@@ -457,7 +457,7 @@ def _pad_odd_without_word(docx_path):
     """返回 [(名称, 起始物理页, 是否补过页)]；做不了时返回 None。"""
     from docx import Document
     import importlib.util
-    if not any(importlib.util.find_spec(m) for m in ("fitz", "pypdfium2")):
+    if not any(importlib.util.find_spec(m) for m in ("pymupdf", "fitz", "pypdfium2")):
         print("--pad-odd：PyMuPDF、pypdfium2 都没装（pip install pypdfium2），无法判断页码，本次未补页", file=sys.stderr)
         return None
     if not _soffice_exe():
@@ -599,7 +599,15 @@ def _split_tables(doc, splits):
 def _render_pdf(pdf, outdir, pages):
     """PDF → PNG：每 8 页一张拼版 sheet_N.png；--page 指定的页另出大图 page_N.png。"""
     try:
-        import fitz
+        from PIL import Image
+    except ImportError:
+        print("未安装 pillow，跳过预览图（python -m pip install pillow；可直接打开 PDF 查看）", file=sys.stderr)
+        return []
+    try:
+        try:
+            import pymupdf as fitz   # PyMuPDF 1.24.3 起的写法；旧的 fitz 名字新版会提示弃用
+        except ImportError:
+            import fitz
 
         def page_images(dpi, only=None):
             d = fitz.open(pdf)
@@ -621,7 +629,6 @@ def _render_pdf(pdf, outdir, pages):
         except ImportError:
             print("未安装 PyMuPDF / pypdfium2，跳过预览图（可直接打开 PDF 查看）", file=sys.stderr)
             return []
-    from PIL import Image
     os.makedirs(outdir, exist_ok=True)
     made, thumbs = [], [im for _, im in page_images(60)]
     cols = 4

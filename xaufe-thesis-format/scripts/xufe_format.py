@@ -1281,10 +1281,10 @@ DECLARATION = [
 ]
 
 
-def decl_sign_lines(major="", sid=""):
+def decl_sign_lines(major="", sid="", sign="", date=""):
     """签名区照 2027 届封皮模板的文字：签名、专业、学号三行加一行日期（不写“日期：”）。
-    生成论文、补声明页时专业和学号留空由本人填写；修正时只照搬原稿里本人已经填好的。"""
-    return ("毕业论文签名：", "专业：" + major, "学号：" + sid, "　　年　　月　　日")
+    生成论文、补声明页时都留空由本人填写；修正时只照搬原稿里本人已经填好的。"""
+    return ("毕业论文签名：" + sign, "专业：" + major, "学号：" + sid, date or "　　年　　月　　日")
 
 
 def decl_sign_layout(p):

@@ -732,31 +732,61 @@ def add_declaration(blocks, rep):
     return blocks[:k] + new + blocks[k:]
 
 
+_SIGN_LABEL = re.compile(r"^[\s　]*(毕业论文签名|论文作者签名|作者签名|学生签名|本人签名|签[\s　]*名|专[\s　]*业|学[\s　]*号|"
+                         r"日[\s　]*期)[\s　]*[:：]")
+_SIGN_ANY_LABEL = re.compile(r"(签[\s　]*名|专[\s　]*业|学[\s　]*号|日[\s　]*期)[\s　]*[:：]")
+_SIGN_DATE = re.compile(r"[\s　Xx\d]*年[\s　Xx\d]*月[\s　Xx\d]*日[\s　]*")
+# 学校模板里的占位文字（“专业：专业”“X年X月X日”）：当作没填
+_SIGN_PLACEHOLDER = re.compile(r"^(?:姓名|签名|专业|学号|姓名内容|专业内容|学号内容|[Xx×_＿\-—]*)$")
+
+
+def _sign_key(label):
+    label = norm(label)
+    return "sign" if "签" in label else "major" if label == "专业" else "sid" if label == "学号" else "date"
+
+
+def _sign_value(key, v):
+    n = norm(v)
+    if key == "date":
+        if not re.search(r"\d", n):
+            return ""
+        m = re.fullmatch(r"(\d{4})年(\d{0,2})月(\d{0,2})日?", n)
+        return f"{m.group(1)}年{m.group(2) or '　　'}月{m.group(3) or '　　'}日" if m else n
+    return "" if _SIGN_PLACEHOLDER.match(n) else v.strip(" \t　")
+
+
 def normalize_decl_sign(blocks, rep):
     """声明页签名区统一成 2027 届封皮模板的写法（签名、专业、学号、日期四行左对齐放在右侧）。
-    只在每一行都认得出时改；专业、学号照搬原来填的内容。"""
+    按项读：每行一项、每项都认得出时才改；本人已经填的签名、专业、学号、日期照搬，模板占位字当空。
+    一行里写了好几项（如“作者签名：　日期：”）或有认不出的行时保持原样。"""
     signs = [b for b in blocks if b.role == "decl_sign"]
     if not signs:
         return
-    major = sid = ""
+    got = {}
     for b in signs:
         t = xf.para_text(b.el)
-        m = re.match(r"^[\s　]*(签[\s　]*名|毕业论文签名|作者签名|学生签名|专[\s　]*业|学[\s　]*号|日[\s　]*期)[\s　]*[:：][\s　]*(.*)$", t)
-        if m:
-            v = m.group(2).strip().strip("　")
-            if "专" in m.group(1):
-                major = v
-            elif "学" in m.group(1) and "签" not in m.group(1):
-                sid = v
+        if not norm(t):
             continue
-        if not re.fullmatch(r"[\s　X\dx]*年[\s　X\dx]*月[\s　X\dx]*日[\s　]*", t):
+        m = _SIGN_LABEL.match(t)
+        if m:
+            key, v = _sign_key(m.group(1)), t[m.end():]
+            if _SIGN_ANY_LABEL.search(v):
+                return
+        elif _SIGN_DATE.fullmatch(t):
+            key, v = "date", t
+        else:
             return
-    lines = xf.decl_sign_lines(major, sid)
-    if [xf.para_text(b.el) for b in signs] == list(lines):
-        return
+        if key in got:
+            return
+        got[key] = _sign_value(key, v)
+    lines = xf.decl_sign_lines(got.get("major", ""), got.get("sid", ""), got.get("sign", ""), got.get("date", ""))
+    same = [xf.para_text(b.el) for b in signs] == list(lines)
     for b, t in zip(signs, lines):
-        xf.set_para_text(b.el, t)
+        if not same:
+            xf.set_para_text(b.el, t)
         xf.decl_sign_layout(b.el)
+    if same:
+        return
     for b in signs[len(lines):]:
         xf.set_para_text(b.el, "")
     if len(signs) < len(lines):
@@ -770,7 +800,7 @@ def normalize_decl_sign(blocks, rep):
             nb = xf.Block(p, "p", "decl_sign")
             blocks.insert(k, nb)
             signs.append(nb)
-    rep.count("声明页签名区统一成学校封皮模板的写法（签名、专业、学号、日期四行左对齐放在右侧）")
+    rep.count("声明页签名区统一成学校封皮模板的写法（签名、专业、学号、日期四行左对齐放在右侧，已填的内容照搬）")
 
 
 def relocate_captions(blocks, rep):

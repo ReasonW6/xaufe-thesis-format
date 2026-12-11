@@ -35,10 +35,10 @@
 3. **装 Python 依赖**：需要 Python 3，在终端里运行：
 
    ```bash
-   python -m pip install python-docx lxml pymupdf
+   python -m pip install python-docx lxml pypdfium2 pillow
    ```
 
-   也可以在你放论文的文件夹里运行 `python <skills 目录>/xaufe-thesis-format/scripts/check_env.py`：它会检查环境，缺的依赖装进这个文件夹下的 `.xaufe-deps`，不动系统 Python。AI 助手每次开工前也会先跑一遍它。
+   `pypdfium2`、`pillow` 是可选的（预览图、PDF 自检、奇数页补页用）。也可以在你放论文的文件夹里运行 `python <skills 目录>/xaufe-thesis-format/scripts/check_env.py`：它会检查环境，缺的依赖装进这个文件夹下的 `.xaufe-deps`，不动系统 Python，系统里已经装好的包照常优先用。AI 助手每次开工前也会先跑一遍它。
 
 4. **检查**：运行下面的命令，能打印出帮助说明就装好了：
 
@@ -57,7 +57,7 @@
 ## 运行依赖
 
 - Python 3，以及 `python-docx`、`lxml`（必需）。
-- `pymupdf` 或 `pypdfium2`，二选一（可选）：用于预览图、PDF 自检和奇数页补页，没有时会跳过并提示。
+- PDF 库 `pypdfium2` 或 `pymupdf`，二选一（可选）：用于 PDF 自检和奇数页补页；生成预览图还要 `pillow`。没有时会跳过并提示。推荐 `pypdfium2`：新版 `pymupdf` 会连带装上几百 MB 的依赖。
 - Microsoft Word（Windows，可选，推荐）：用它更新目录页码、导出 PDF、给跨页表格加“续表”。没有 Word 时用 LibreOffice 排版、算出目录页码写进 docx。两样都没有时，目录是占位文字，需要用 Word 打开后选“更新域”。
 
 ## 怎么用

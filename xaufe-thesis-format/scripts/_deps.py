@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""让脚本找到 check_env.py 装在工作区里的依赖（<工作区>/.xaufe-deps）。各脚本开头 import 一下即可。"""
+"""让脚本找到 check_env.py 装在工作区里的依赖（<工作区>/.xaufe-deps）。各脚本开头 import 一下即可。
+
+放在搜索路径的最后：只补系统 Python 里没有的包，不会挡住系统里已经能用的包
+（工作区里残留的旧包，比如换过 Python 版本后的 lxml，也就不会让本来能跑的环境坏掉）。
+"""
 import os
 import sys
 
@@ -17,8 +21,10 @@ def candidates():
         d = parent
 
 
-for _p in candidates():
-    if os.path.isdir(_p):
-        if _p not in sys.path:
-            sys.path.insert(0, _p)
-        break
+def find():
+    return next((p for p in candidates() if os.path.isdir(p)), None)
+
+
+_found = find()
+if _found and _found not in sys.path:
+    sys.path.append(_found)

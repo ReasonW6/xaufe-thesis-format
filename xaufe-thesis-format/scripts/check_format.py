@@ -224,7 +224,10 @@ class Checker:
 def pdf_pages(pdf):
     """[(页高, [(x0, y0, x1, y1, 文字), …]), …]，y 从页顶算起。PyMuPDF 或 pypdfium2 有一个即可；都没有返回 None。"""
     try:
-        import fitz
+        try:
+            import pymupdf as fitz   # PyMuPDF 1.24.3 起的写法；旧的 fitz 名字新版会提示弃用
+        except ImportError:
+            import fitz
         return [(pg.rect.height, [b[:5] for b in pg.get_text("blocks")]) for pg in fitz.open(pdf)]
     except ImportError:
         pass
@@ -678,8 +681,10 @@ def check(path, pdf=None, orig=None):
         o = Doc(orig)
         # 编号会被统一（图2-1→图1、（2-1）→（1））、副标题标签换成破折号：比对时都抹掉
         # 文字公式会换成 Word 公式（减号变成 −、文字在 m:t 里、上下标的 ^ _ { } 和括号变成公式结构）
+        # 声明签名区统一成模板写法时，“作者签名：”“日期：”这类标签会换掉（填的内容照搬）：比对时抹掉标签
         unify = lambda s: re.sub(r"[\^_{}()（）\[\]|]", "", re.sub(
-            r"(?<=[图表])\d+([.\-－—–]\d+)?|[（(]\d+([.\-－—–]\d+)?[)）]$|^副标题|^——|[;；,，、:：。.]",
+            r"(?<=[图表])\d+([.\-－—–]\d+)?|[（(]\d+([.\-－—–]\d+)?[)）]$|^副标题|^——|[;；,，、:：。.]|"
+            r"(?:毕业论文|论文作者|作者|学生|本人)?签名(?=[:：])|日期(?=[:：])",
             "", s.replace("−", "-").replace("∗", "*")))
         math_text = lambda p: "".join(t.text or "" for t in p.iter(q("m:t")))
         out_text = unify(norm("".join(text_of(p) + math_text(p) for p in d.body.iter(W + "p"))).casefold())
