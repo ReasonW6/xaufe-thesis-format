@@ -43,7 +43,7 @@ TCPR_ORDER = ["cnfStyle", "tcW", "gridSpan", "hMerge", "vMerge", "tcBorders", "s
               "textDirection", "tcFitText", "vAlign", "hideMark"]
 TBLPR_ORDER = ["tblStyle", "tblpPr", "tblOverlap", "bidiVisual", "tblStyleRowBandSize", "tblStyleColBandSize",
                "tblW", "jc", "tblCellSpacing", "tblInd", "tblBorders", "shd", "tblLayout", "tblCellMar",
-               "tblLook"]
+               "tblLook", "tblCaption", "tblDescription"]
 
 ROLES_HELP = """\
 blank            空行
@@ -208,6 +208,111 @@ def tab_equation(p):
     first = next(text_nodes(p))
     first.addprevious(OxmlElement("w:tab"))
     return True
+
+
+EQ_LABEL = re.compile(r"[（(]((?:附录\d+[-－])?\d+(?:[-.－]\d+)?)[)）]\s*$")
+EQ_TABLE_TAG = "XufeEquation"   # 公式表格的标记（w:tblCaption），自检和重跑时据此认出
+
+
+def is_equation_table(tbl):
+    cap = tbl.find(W("tblPr") + "/" + W("tblCaption"))
+    return cap is not None and cap.get(W("val")) == EQ_TABLE_TAG
+
+
+def equation_table(math_para, label, style_id):
+    """独立公式：无边框三栏表格，中栏是 Word 公式（显示模式、居中），右栏是编号（n）。
+    比“制表位 + 行内公式”好：公式独占一个段落，Word / WPS / LibreOffice 都按显示模式排（分式、求和号不缩小）。"""
+    side = 1100
+    widths = (side, TEXT_WIDTH - 2 * side, side)
+    tbl = OxmlElement("w:tbl")
+    tblPr = OxmlElement("w:tblPr")
+    tbl.append(tblPr)
+    _set_child(tblPr, "tblW", TBLPR_ORDER, w=TEXT_WIDTH, type="dxa")
+    _set_child(tblPr, "jc", TBLPR_ORDER, val="center")
+    borders = OxmlElement("w:tblBorders")
+    for side_name in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        borders.append(_border(side_name, "none"))
+    _insert_ordered(tblPr, borders, TBLPR_ORDER)
+    _set_child(tblPr, "tblLayout", TBLPR_ORDER, type="fixed")
+    mar = OxmlElement("w:tblCellMar")
+    for side_name in ("left", "right"):
+        e = OxmlElement("w:" + side_name)
+        e.set(W("w"), "0")
+        e.set(W("type"), "dxa")
+        mar.append(e)
+    _insert_ordered(tblPr, mar, TBLPR_ORDER)
+    _set_child(tblPr, "tblLook", TBLPR_ORDER, val="0000", firstRow="0", lastRow="0", firstColumn="0",
+               lastColumn="0", noHBand="1", noVBand="1")
+    _set_child(tblPr, "tblCaption", TBLPR_ORDER, val=EQ_TABLE_TAG)
+    grid = OxmlElement("w:tblGrid")
+    for w in widths:
+        gc = OxmlElement("w:gridCol")
+        gc.set(W("w"), str(w))
+        grid.append(gc)
+    tbl.append(grid)
+    tr = OxmlElement("w:tr")
+    trPr = OxmlElement("w:trPr")
+    trPr.append(OxmlElement("w:cantSplit"))
+    tr.append(trPr)
+    tbl.append(tr)
+    for k, w in enumerate(widths):
+        tc = OxmlElement("w:tc")
+        tcPr = OxmlElement("w:tcPr")
+        _set_child(tcPr, "tcW", TCPR_ORDER, w=w, type="dxa")
+        _set_child(tcPr, "vAlign", TCPR_ORDER, val="center")
+        tc.append(tcPr)
+        p = OxmlElement("w:p")
+        reset_ppr(p, style_id)
+        set_ppr(p, "jc", val=("left", "center", "right")[k])
+        if k == 1:
+            p.append(math_para)
+        elif k == 2 and label:
+            p.append(make_run(label))
+        tc.append(p)
+        tr.append(tc)
+    return tbl
+
+
+def equation_label(num):
+    return f"（{num}）" if num else ""
+
+
+def para_segments(p, stop=None):
+    """段落文字按 run 切成 [(文字, 上下标)]，最多取前 stop 个字符（制表符当空格）。"""
+    out, n = [], 0
+    for r in iter_runs(p):
+        va = r.find(W("rPr") + "/" + W("vertAlign"))
+        va = va.get(W("val")) if va is not None else None
+        text = "".join(" " if c.tag == W("tab") else "-" if c.tag == W("noBreakHyphen") else (c.text or "")
+                       for c in r if c.tag in (W("t"), W("tab"), W("noBreakHyphen")))
+        if stop is not None:
+            text = text[:max(0, stop - n)]
+        n += len(text)
+        if text:
+            out.append((text, va))
+    return out
+
+
+def text_equation_to_table(p, style_id):
+    """把 Word 里打成文字的公式（如“y = ax + b    (1)”）换成 Word 公式表格。返回新表格；不是文字公式返回 None。"""
+    import omml
+    if p.find(".//" + qn("m:oMath")) is not None or any(
+            c.tag == W("object") for r in iter_runs(p) for c in r) or has_image(p):
+        return None
+    t = para_text(p)
+    m = EQ_LABEL.search(t)
+    body_len = m.start() if m else len(t)
+    segs = para_segments(p, body_len)
+    if not norm("".join(x for x, _ in segs)):
+        return None
+    src = omml.text_to_latex(segs)
+    try:
+        math = omml.latex_to_omath_para(src)
+    except omml.LatexError:
+        para = omml._el("oMathPara")
+        para.append(omml.fallback_omath("".join(x for x, _ in segs).strip()))
+        math = para
+    return equation_table(math, equation_label(m.group(1).replace("－", "-")) if m else "", style_id)
 
 
 def replace_span(p, a, b, new):
@@ -754,7 +859,9 @@ def renumber_headings(blocks, rep):
 
 # ───────────────────────── 图表题 / 关键词 / 参考文献 ─────────────────────────
 
-CAPTION_RE = re.compile(r"^\s*(续?)(图|表)格?[\s　]*(\d+(?:[\.\-－—–]\d+)*)[\s　:：\.．、]*")
+# 附录里的图表题前面带“附录1”（规范：附录中的图表另行编号，编号前加“附录1”字样）
+CAPTION_RE = re.compile(r"^\s*(?:附录[0-9A-Za-z一二三四五六七八九十]{1,3}[\s　\-－]*)?(续?)(图|表)格?[\s　]*"
+                        r"(\d+(?:[\.\-－—–]\d+)*)[\s　:：\.．、]*")
 
 
 SUBTITLE = re.compile(r"^\s*(?:论文)?副\s*标\s*题\s*[:：]\s*|^\s*(?:——|─{2}|－{2})\s*")
@@ -795,6 +902,44 @@ def sequential_numbers(blocks, rep):
     rep.count(f"图、表、公式的分章编号改为全文顺序编号（图1、表1、（1）…），正文引用同步改了 {n} 处")
 
 
+CONT_CAPTION = re.compile(r"^\s*(?:附录[0-9A-Za-z一二三四五六七八九十]{1,3}[\s　\-－]*)?续\s*表\s*\d+")
+
+
+def _row_text(tr):
+    return norm("".join(t.text or "" for t in tr.iter(W("t"))))
+
+
+def merge_continued_tables(body):
+    """“续表N”并回原表：表格 → [空段] → “续表N” → [空段] → 表格，把后一个表去掉重复的表头后接到前一个表上。
+    修正已有论文前、以及 refresh 重新判断跨页前调用（版面变了，续表要重新加）。返回合并的个数。"""
+    n = 0
+    for cap in list(body.iter(W("p"))):
+        if cap.getparent() is not body or not CONT_CAPTION.match(para_text(cap)):
+            continue
+        prev, nxt = cap.getprevious(), cap.getnext()
+        gap_before, gap_after = [], []
+        while prev is not None and prev.tag == W("p") and not norm(para_text(prev)) and not has_image(prev) \
+                and prev.find(W("pPr") + "/" + W("sectPr")) is None:
+            gap_before.append(prev)
+            prev = prev.getprevious()
+        while nxt is not None and nxt.tag == W("p") and not norm(para_text(nxt)) and not has_image(nxt) \
+                and nxt.find(W("pPr") + "/" + W("sectPr")) is None:
+            gap_after.append(nxt)
+            nxt = nxt.getnext()
+        if prev is None or nxt is None or prev.tag != W("tbl") or nxt.tag != W("tbl"):
+            continue
+        r1, r2 = prev.findall(W("tr")), nxt.findall(W("tr"))
+        k = 0   # 续表开头重复的表头
+        while k < len(r2) and k < len(r1) - 1 and _row_text(r2[k]) == _row_text(r1[k]):
+            k += 1
+        for tr in r2[k:]:
+            prev.append(tr)
+        for el in gap_before + [cap] + gap_after + [nxt]:
+            el.getparent().remove(el)
+        n += 1
+    return n
+
+
 def normalize_caption(b, rep):
     old = para_text(b.el)
     m = CAPTION_RE.match(old)
@@ -826,7 +971,7 @@ def normalize_caption(b, rep):
                     rep.count("图表题编号与题名之间统一为一个空格")
                 break
         return
-    new_prefix = f"{m.group(1)}{m.group(2)}{m.group(3)} "
+    new_prefix = f"{old[:m.start(1)].strip()}{m.group(1)}{m.group(2)}{m.group(3)}" + (" " if old[m.end():].strip() else "")
     if old[:m.end()] != new_prefix:
         strip_leading(b.el, m.end())
         prepend_text(b.el, new_prefix)
@@ -957,11 +1102,76 @@ def _is_code_table(tbl):
     return total > 0 and mono * 2 >= total
 
 
+EMU_PER_TWIP = 635
+WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+
+def fit_table_width(tbl, rep):
+    """比版心宽的表格（多半来自横向页）按比例缩到版心宽度。返回缩放比例（没缩返回 1）。"""
+    grid = tbl.find(W("tblGrid"))
+    cols = [gc for gc in grid.findall(W("gridCol"))] if grid is not None else []
+    total = sum(int(gc.get(W("w"), 0) or 0) for gc in cols)
+    tblW = tbl.find(W("tblPr") + "/" + W("tblW"))
+    if tblW is not None and tblW.get(W("type")) == "dxa":
+        total = max(total, int(tblW.get(W("w"), 0) or 0))
+    if total <= TEXT_WIDTH + 30:
+        return 1
+    f = TEXT_WIDTH / total
+    for gc in cols:
+        gc.set(W("w"), str(int(int(gc.get(W("w"), 0) or 0) * f)))
+    for tcw in tbl.iter(W("tcW")):
+        if tcw.get(W("type")) in (None, "dxa"):
+            tcw.set(W("w"), str(int(int(tcw.get(W("w"), 0) or 0) * f)))
+    if tblW is not None and tblW.get(W("type")) in (None, "dxa"):
+        tblW.set(W("w"), str(TEXT_WIDTH))
+    rep.count("超出版心的宽表格按比例缩到版心宽度（规范要求纵向排版，不再用横向页）")
+    if f < 0.6:
+        rep.warn(f"有表格宽度缩到原来的 {int(f * 100)}%（原来多半放在横向页上），请看一眼是否太挤；"
+                 "列太多时可以考虑拆成两个表或转置")
+    return f
+
+
+def fit_images(p, rep, limit=None):
+    """段落里比版心宽的图片（嵌入型或浮动型、DrawingML 或 VML）按比例缩到版心宽度。"""
+    limit_emu = (limit or TEXT_WIDTH) * EMU_PER_TWIP
+    n = 0
+    for ext in p.iter("{%s}extent" % WP_NS):
+        cx, cy = int(ext.get("cx", 0)), int(ext.get("cy", 0))
+        if cx <= limit_emu * 1.01:
+            continue
+        f = limit_emu / cx
+        ext.set("cx", str(int(cx * f)))
+        ext.set("cy", str(int(cy * f)))
+        holder = ext.getparent()
+        for a in holder.iter("{%s}ext" % A_NS):
+            if a.get("cx") is not None and int(a.get("cx")) == cx:
+                a.set("cx", str(int(cx * f)))
+                a.set("cy", str(int(int(a.get("cy", 0)) * f)))
+        n += 1
+    for shape in p.iter("{urn:schemas-microsoft-com:vml}shape"):
+        st = shape.get("style") or ""
+        mw = re.search(r"width:([\d.]+)pt", st)
+        mh = re.search(r"height:([\d.]+)pt", st)
+        if not mw or float(mw.group(1)) * 20 <= (limit or TEXT_WIDTH) * 1.01:
+            continue
+        f = (limit or TEXT_WIDTH) / 20 / float(mw.group(1))
+        st = st.replace(mw.group(0), "width:%.1fpt" % (float(mw.group(1)) * f))
+        if mh:
+            st = st.replace(mh.group(0), "height:%.1fpt" % (float(mh.group(1)) * f))
+        shape.set("style", st)
+        n += 1
+    if n:
+        rep.count("超出版心的图片按比例缩到版心宽度", n)
+    return n
+
+
 def format_table(tbl, S, keep_rstyles, rep):
     """三线表：上下线 1.5 磅，表头下线 0.25 磅，无竖线；表内文字五号。"""
     if tbl.find(".//" + W("drawing")) is not None or tbl.find(".//" + W("pict")) is not None:
         rep.warn("有表格里含图片（可能是排版用的表格），未改成三线表，请人工确认")
         return
+    fit_table_width(tbl, rep)
     if _is_code_table(tbl):
         rep.count("代码块表格保持原样（不改成三线表、保留等宽字体）")
         return
@@ -1003,6 +1213,15 @@ def format_table(tbl, S, keep_rstyles, rep):
             header += 1
     for ri, tr in enumerate(rows):
         _drop(tr, "tblPrEx")
+        # 行不跨页断开；表头行标成“标题行”，跨页时 Word / WPS 会在下一页重复表头
+        trPr = tr.find(W("trPr"))
+        if trPr is None:
+            trPr = OxmlElement("w:trPr")
+            tr.insert(0, trPr)
+        if trPr.find(W("cantSplit")) is None:
+            trPr.insert(0, OxmlElement("w:cantSplit"))
+        if ri < header and len(rows) > header and trPr.find(W("tblHeader")) is None:
+            trPr.append(OxmlElement("w:tblHeader"))
         for tc in tr.findall(W("tc")):
             tcPr = tc.find(W("tcPr"))
             if tcPr is None:
@@ -1509,8 +1728,22 @@ def content_checks(blocks, rep):
     dedup = [z for i, z in enumerate(order) if z not in order[:i]]
     if dedup != want:
         rep.warn("后置部分顺序应为：参考文献 → 附录 → 致谢，当前顺序不符，未自动调整")
+    for kind in ("图", "表"):   # 规范：图、表按出现先后全文顺序编号
+        nums = []
+        for b in blocks:
+            if b.zone == "body" and b.role in ("fig_caption", "tbl_caption"):
+                m = CAPTION_RE.match(para_text(b.el))
+                if m and m.group(2) == kind and not m.group(1) and m.group(3).isdigit():
+                    nums.append(int(m.group(3)))
+        if nums and nums != list(range(1, len(nums) + 1)):
+            rep.warn(f"正文里{kind}的编号依次是 {'、'.join(map(str, nums[:12]))}{'…' if len(nums) > 12 else ''}，"
+                     f"规范要求按出现先后连续编号（{kind}1、{kind}2…）。改编号要同步改正文里的引用，未自动处理")
     if any(b.role == "equation" and "\t" not in para_text(b.el) for b in blocks):
         rep.warn("有公式只做了居中（没认出行末编号）：编号（1）（2）…应靠右，请人工核对")
+    unnumbered = sum(1 for b in blocks if b.kind == "tbl" and is_equation_table(b.el)
+                     and not norm("".join(t.text or "" for t in b.el.iter(W("t")))))
+    if unnumbered:
+        rep.warn(f"有 {unnumbered} 个公式没有编号。规范要求公式按全文顺序编号（1）（2）…，请补上")
     cjk_punct = sum(len(re.findall(r"[，。；：（）“”、！？]", b.text)) for b in blocks
                     if b.zone == "en_abs" and b.role in ("body", "en_title", "en_keywords"))
     if cjk_punct:
@@ -1530,18 +1763,20 @@ def structure_warnings(doc, blocks, rep):
         sz = sp.find(W("pgSz"))
         if sz is not None and (sz.get(W("orient")) == "landscape"
                                or int(sz.get(W("w"), 0) or 0) > int(sz.get(W("h"), 0) or 0)):
-            rep.warn("原文有横向页（多半是为了放宽表格）。规范要求纵向排版，已统一为纵向；"
-                     "请检查宽表格是否超出版心，必要时缩小字号或调整列宽")
+            rep.count("原文的横向页统一为纵向（规范：纵向打印），其上的宽表格、宽图按比例缩到版心宽度")
             break
     if any(True for _ in body.iter(W("ins"), W("del"), W("moveFrom"), W("moveTo"))):
-        rep.warn("文档里有未处理的修订痕迹，请先在 Word 中“审阅 → 接受/拒绝所有修订”再定稿")
-    boxes = sum(1 for b in blocks if b.zone != "cover" and b.el.find(".//" + W("txbxContent")) is not None)
+        rep.warn("文档里有未处理的修订痕迹（用了 --keep-revisions），请先在 Word 中“审阅 → 接受/拒绝所有修订”再定稿")
+    import prepare
+    boxes = sum(len(prepare.standalone_textbox_runs(b.el)) for b in blocks
+                if b.kind == "p" and b.zone not in ("cover", "decl"))
     if boxes:
-        rep.warn(f"正文部分有 {boxes} 处浮动文本框（常见于模板里的格式说明框），格式未改动，定稿前请确认是否删除")
+        rep.warn(f"正文部分还有 {boxes} 个浮动文本框，格式未改动，请确认")
     for rel in doc.part.rels.values():
         if rel.reltype.endswith("/endnotes"):
             root = etree.fromstring(rel.target_part.blob)
-            if any(int(e.get(W("id"), 0)) > 0 for e in root.findall(W("endnote"))):
+            if any(int(e.get(W("id"), 0)) > 0 for e in root.findall(W("endnote"))) \
+                    and any(True for _ in body.iter(W("endnoteReference"))):
                 rep.warn("文档使用了尾注。规范要求注释采用脚注（页下注），请改为脚注")
 
 
@@ -1757,7 +1992,11 @@ def format_document(doc, blocks, rep, renumber=True):
     for b in blocks:
         role = b.role
         if b.kind == "tbl":
-            if b.zone not in ("cover", "decl"):
+            if is_equation_table(b.el):
+                for cp in b.el.iter(W("p")):
+                    reset_ppr(cp, S["equation"], keep=("jc",))
+                rep.count("公式为 Word 公式（显示模式居中），编号（n）靠右")
+            elif b.zone not in ("cover", "decl"):
                 format_table(b.el, S, keep_rs, rep)
             continue
         if b.kind == "p" and role == "other" and b.zone not in ("cover", "decl") and para_text(b.el).strip():
@@ -1794,6 +2033,11 @@ def format_document(doc, blocks, rep, renumber=True):
         if role in fixed_text and not has_field(p):
             if para_text(p) != fixed_text[role]:
                 set_para_text(p, fixed_text[role])
+        if role == "appendix_heading" and not has_field(p):
+            t = para_text(p)
+            if re.search(r"[\s　:：、.．]+$", t):   # “附录1：”→“附录1”
+                set_para_text(p, re.sub(r"[\s　:：、.．]+$", "", t).strip())
+                rep.count("附录标题去掉末尾的冒号等标点（规范写法：附录1、附录2）")
         if role in ("fig_caption", "tbl_caption"):
             normalize_caption(b, rep)
         if role == "zh_subtitle":
@@ -1802,6 +2046,17 @@ def format_document(doc, blocks, rep, renumber=True):
                 prepend_text(p, "——")
         if role in ("zh_keywords", "en_keywords"):
             rebuild_keywords(b, role == "en_keywords", rep)
+
+        if role == "figure" or (b.zone not in ("cover", "decl") and has_image(p)):
+            fit_images(p, rep)
+        if role == "equation":
+            tbl = text_equation_to_table(p, S["equation"])
+            if tbl is not None:
+                p.addprevious(tbl)
+                p.getparent().remove(p)
+                b.el, b.kind, b.role = tbl, "tbl", "eq_tbl"
+                rep.count("文字公式改为 Word 公式（可在 Word 里直接编辑），居中、编号（n）靠右")
+                continue
 
         keep = ()
         if role == "body":
@@ -1827,6 +2082,21 @@ def format_document(doc, blocks, rep, renumber=True):
             rep.count("含分式等高公式的段落行距改为“最小值 20 磅”，避免公式被裁切")
         if role in label:
             rep.count(label[role])
+
+    # 两个表格紧挨着时 Word 会把它们并成一个表，中间垫一个空段（连续的公式表格并在一起无妨，不垫）
+    sep = []
+    for b in blocks:
+        prev = sep[-1] if sep else None
+        if prev is not None and prev.kind == "tbl" and b.kind == "tbl" and prev.el.getnext() is b.el \
+                and not (is_equation_table(prev.el) and is_equation_table(b.el)):
+            p = OxmlElement("w:p")
+            reset_ppr(p, S["normal"])
+            b.el.addprevious(p)
+            nb = Block(p, "p", "blank")
+            nb.zone = b.zone
+            sep.append(nb)
+        sep.append(b)
+    blocks = sep
 
     format_footnotes(doc, S, keep_rs, rep)
     layout_sections(doc, blocks, S, rep)

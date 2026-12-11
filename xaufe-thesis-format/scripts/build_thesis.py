@@ -20,11 +20,11 @@ from docx.oxml import OxmlElement  # noqa: E402
 from docx.shared import Cm  # noqa: E402
 from docx.text.paragraph import Paragraph  # noqa: E402
 
+import cover  # noqa: E402
+import omml  # noqa: E402
 import xufe_format as xf  # noqa: E402
-from xufe_format import HEI, SONG, TNR, W, norm  # noqa: E402
+from xufe_format import W, norm  # noqa: E402
 
-ASSETS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
-LOGO = os.path.join(ASSETS, "xufe-logo.png")
 
 KEYMAP = {"title": "title", "题目": "title", "论文题目": "title", "subtitle": "subtitle", "副标题": "subtitle",
           "title_en": "title_en", "英文题目": "title_en", "author": "author", "姓名": "author",
@@ -33,40 +33,9 @@ KEYMAP = {"title": "title", "题目": "title", "论文题目": "title", "subtitl
           "date": "date", "完成日期": "date", "keywords": "keywords", "关键词": "keywords",
           "keywords_en": "keywords_en", "英文关键词": "keywords_en"}
 
+# 行内公式 $…$ 前后只排除英文字母数字（中文习惯不留空格：“其中$x$为…”）
 TOKEN = re.compile(r"(\*\*.+?\*\*|(?<![\*\w])\*[^*\s](?:[^*]*[^*\s])?\*(?!\*)|<sup>.+?</sup>|<sub>.+?</sub>"
-                   r"|\[\^[^\]]+\])")
-
-
-COVER_LINE = 17   # 封面题目栏一行能放下的三号字数
-# 题目里常见的“收尾词”，可以在它们前面断行
-_BREAK_BEFORE = ("研究", "设计", "分析", "探讨", "探析", "路径", "方法", "系统", "策略", "对策", "影响", "机制",
-                 "模型", "平台", "实现", "应用", "评价", "预测", "优化", "现状", "问题")
-_BREAK_AFTER = ("背景下", "视角下", "视域下", "环境下", "条件下", "框架下", "时代", "为例")
-
-
-def split_title(title, width=COVER_LINE):
-    """封面题目太长时分成两行：优先在“的、与、和、及、——、标点”之后断开，不拆开词语和英文单词。"""
-    if len(title) <= width:
-        return [title]
-    best = None
-    for k in range(1, len(title)):
-        a, b = title[:k], title[k:]
-        if len(a) > width or len(b) > width:
-            continue
-        natural = a[-1] in "的与和及、，,：:" or b.startswith("——") or a.endswith("——") \
-            or b.startswith(_BREAK_BEFORE) or a.endswith(_BREAK_AFTER)
-        if not natural or re.match(r"[A-Za-z0-9]", a[-1]) and re.match(r"[A-Za-z0-9]", b[0]):
-            continue
-        score = abs(len(a) - len(b))
-        if best is None or score < best[0]:
-            best = (score, k)
-    if best is None:   # 没有自然断点：靠中间断，但不拆开英文单词/数字
-        k = (len(title) + 1) // 2
-        while 0 < k < len(title) and re.match(r"[A-Za-z0-9]", title[k - 1]) and re.match(r"[A-Za-z0-9]", title[k]):
-            k += 1
-        best = (0, k)
-    k = best[1]
-    return [title[:k], title[k:]]
+                   r"|\[\^[^\]]+\]|(?<![\\$A-Za-z0-9])\$(?=\S)(?:\\\$|[^$\n])+?(?<=\S)\$(?![A-Za-z0-9$]))")
 
 
 class Builder:
@@ -116,6 +85,8 @@ class Builder:
                     xf.add_footnote(self.doc, p, note)
                 else:
                     p.append(xf.make_run(tok))
+            elif tok.startswith("$"):
+                self.inline_math(p, tok[1:-1])
             elif tok.startswith("<sup>"):
                 p.append(xf.make_run(tok[5:-6], vert="superscript"))
             elif tok.startswith("<sub>"):
@@ -126,87 +97,23 @@ class Builder:
         if pos < len(text):
             p.append(xf.make_run(text[pos:]))
 
-    # ── 封面与声明（规范只规定字体字号，版式参照学校模板）──
-    def _cover_para(self, text="", east=SONG, size=12, bold=False, jc="center", line=240):
-        p = OxmlElement("w:p")
-        self.add(p, "p", "cover")
-        xf.set_ppr(p, "spacing", before=0, after=0, line=line, lineRule="auto")
-        xf.set_ppr(p, "ind", firstLine=0, firstLineChars=0)
-        xf.set_ppr(p, "jc", val=jc)
-        if text:
-            p.append(xf.make_run(text))
-            xf.force_font(p, east, east if east == HEI else TNR, size, bold=bold)
-        return p
+    def inline_math(self, p, src):
+        """正文里的行内公式 $…$ → Word 公式。"""
+        if re.fullmatch(r"[\d.,\s]+", src):   # “$5$”这种更可能是金额，按原文写
+            p.append(xf.make_run("$" + src + "$"))
+            return
+        try:
+            p.append(omml.latex_to_omath(src))
+        except omml.LatexError as e:
+            p.append(omml.fallback_omath(src))
+            self.rep.warn(f"行内公式 ${src[:30]}$ 有 LaTeX 写法没认出（{e}），已原样放进 Word 公式，请在 Word 里核对")
 
-    def _cover_table(self, rows, widths, east, bold):
-        """两列表格：左列标签，右列内容（只画下边框，当作下划线）。"""
-        tbl = self.doc.add_table(rows=len(rows), cols=2)
-        self.body.find(W("sectPr")).addprevious(tbl._tbl)
-        self.blocks.append(xf.Block(tbl._tbl, "tbl", "tbl"))
-        tblPr = tbl._tbl.tblPr
-        xf._drop(tblPr, "tblStyle", "tblLook", "tblW")
-        xf._set_child(tblPr, "tblW", xf.TBLPR_ORDER, w=sum(widths), type="dxa")
-        xf._set_child(tblPr, "jc", xf.TBLPR_ORDER, val="center")
-        xf._set_child(tblPr, "tblLayout", xf.TBLPR_ORDER, type="fixed")
-        grid = tbl._tbl.find(W("tblGrid"))
-        for gc, w in zip(grid.findall(W("gridCol")), widths):
-            gc.set(W("w"), str(w))
-        for tr, row in zip(tbl._tbl.findall(W("tr")), rows):
-            label, value = row[0], row[1]
-            r_size, r_bold = (row[2], row[3]) if len(row) > 2 else (16, bold)
-            trPr = OxmlElement("w:trPr")
-            h = OxmlElement("w:trHeight")
-            h.set(W("val"), "720")
-            h.set(W("hRule"), "exact")
-            trPr.append(h)
-            tr.insert(0, trPr)
-            for ci, (tc, text) in enumerate(zip(tr.findall(W("tc")), (label, value))):
-                tcPr = tc.find(W("tcPr"))
-                xf._set_child(tcPr, "tcW", xf.TCPR_ORDER, w=widths[ci], type="dxa")
-                xf._set_child(tcPr, "vAlign", xf.TCPR_ORDER, val="bottom")
-                if ci == 1:
-                    tb = OxmlElement("w:tcBorders")
-                    tb.append(xf._border("bottom", "single", 6))
-                    xf._insert_ordered(tcPr, tb, xf.TCPR_ORDER)
-                p = tc.find(W("p"))
-                xf.set_ppr(p, "spacing", before=0, after=0, line=240, lineRule="auto")
-                xf.set_ppr(p, "ind", firstLine=0, firstLineChars=0)
-                xf.set_ppr(p, "jc", val="right" if ci == 0 else "center")
-                if text:
-                    p.append(xf.make_run(text))
-                    size, b = (16, bold) if ci == 0 else (r_size, r_bold)
-                    xf.force_font(p, east, east if east == HEI else TNR, size, bold=b)
-
+    # ── 封面（学校 2027 届封皮模板的版式，见 cover.py）与声明 ──
     def cover(self):
-        m = self.meta
-        for key, name in (("title", "论文题目"), ("author", "学生姓名"), ("student_id", "学号"), ("major", "专业"),
-                          ("class", "班级"), ("advisor", "指导教师")):
-            if not m.get(key):
-                self.rep.warn(f"封面缺少“{name}”，已留空，请补充")
-        self._cover_para()
-        self._cover_para()
-        logo = self._cover_para()
-        if os.path.exists(LOGO):
-            Paragraph(logo, self.doc._body).add_run().add_picture(LOGO, width=Cm(9.6))
-        self._cover_para()
-        self._cover_para()
-        self._cover_para("本科毕业论文（设计）", east=HEI, size=36)
-        self._cover_para()
-        self._cover_para()
-        title = m.get("title", "")
-        rows = [("论文题目：", line) if k == 0 else ("", line) for k, line in enumerate(split_title(title))]
-        if m.get("subtitle"):   # 规范：副标题四号黑体（不加粗），正标题下居中，前加破折号
-            rows.append(("", "——" + m["subtitle"].lstrip("—"), 14, False))
-        self._cover_table(rows, [1900, 5900], HEI, True)   # 论文题目：三号黑体加粗
-        self._cover_para()
-        self._cover_para()
-        info = [("学生姓名：", m.get("author", "")), ("学　　号：", m.get("student_id", "")),
-                ("专　　业：", m.get("major", "")), ("班　　级：", m.get("class", "")),
-                ("指导教师：", m.get("advisor", ""))]
-        self._cover_table(info, [1900, 3600], SONG, False)  # 其余项目：三号宋体
-        for _ in range(4):
-            self._cover_para()
-        self._cover_para("完成日期：" + m.get("date", "　　年　月　日"), east=HEI, size=18)
+        for name in cover.missing_fields(self.meta):
+            self.rep.warn(f"封面缺少“{name}”，已留空，请补充")
+        for el, kind, role in cover.build(self.doc, self.meta):
+            self.add(el, kind, role)
 
     def declaration(self):
         self.para("decl_title", "西安财经大学", inline=False)
@@ -252,16 +159,15 @@ class Builder:
 
     def equation(self, text):
         self.eq += 1
-        p = self.para("equation")
         label = f"附录{self.appendix_no}-{self.eq}" if self.appendix_no else str(self.eq)   # 附录公式另行编号
-        for piece in (None, text, None, f"（{label}）"):
-            if piece is None:
-                r = OxmlElement("w:r")
-                r.append(OxmlElement("w:tab"))
-                p.append(r)
-            else:
-                p.append(xf.make_run(piece))
-        self.rep.warn(f"公式（{label}）以纯文字写入，请在 Word 中用公式编辑器重新录入：{text[:30]}")
+        try:
+            math = omml.latex_to_omath_para(text)
+        except omml.LatexError as e:
+            math = omml._el("oMathPara")
+            math.append(omml.fallback_omath(text))
+            self.rep.warn(f"公式（{label}）有 LaTeX 写法没认出（{e}），已原样放进 Word 公式，请在 Word 里核对：{text[:30]}")
+        tbl = xf.equation_table(math, xf.equation_label(label), "XufeEquation")
+        self.add(tbl, "tbl", "eq_tbl")
 
     # ── 解析 ──
     def parse_meta(self):

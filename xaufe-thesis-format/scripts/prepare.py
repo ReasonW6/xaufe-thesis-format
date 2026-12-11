@@ -1,0 +1,324 @@
+# -*- coding: utf-8 -*-
+"""修正已有论文前的预处理：把规范不允许、但又不能只“提示一下”的东西真正处理掉。
+
+  accept_revisions(doc)          接受全部修订（插入保留、删除去掉、格式修订定稿），正文、脚注、尾注都处理
+  endnotes_to_footnotes(doc)     尾注改成脚注（规范：注释采用脚注）
+  unwrap_textboxes(doc, blocks)  正文里的浮动文本框：模板说明框删掉；有内容的文本框把内容放回正文
+  standalone_textbox_runs(p)     段落里“单独的”文本框（不属于组合图形 / 绘图画布）
+  merge_continued_tables(doc)    “续表N”并回原表（版面会变，refresh 时按新版面重新加）
+
+都在 fix_thesis.py 里、套格式之前调用。
+"""
+import copy
+import re
+
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.oxml import OxmlElement
+from lxml import etree
+
+import xufe_format as xf
+from xufe_format import W, norm, para_text
+
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+
+def _local(el):
+    return etree.QName(el).localname if isinstance(el.tag, str) else ""
+
+
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _wlocal(el):
+    """w 命名空间里的元素名；其他命名空间返回空串（DrawingML 里也有 a:moveTo，那是画图路径，不能动）。"""
+    return el.tag[len(_W_NS):] if isinstance(el.tag, str) and el.tag.startswith(_W_NS) else ""
+
+
+def _blob_parts(doc):
+    """脚注、尾注这类 python-docx 不解析的部件：[(part, root)]。"""
+    out = []
+    for rel in doc.part.rels.values():
+        if rel.is_external:
+            continue
+        if rel.reltype in (RT.FOOTNOTES, RT.ENDNOTES, RT.COMMENTS):
+            out.append((rel.target_part, etree.fromstring(rel.target_part.blob)))
+    return out
+
+
+def _save_blob(part, root):
+    part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+# ───────────────────────── 修订 ─────────────────────────
+
+_REMOVE = {"del", "moveFrom", "moveFromRangeStart", "moveFromRangeEnd", "moveToRangeStart", "moveToRangeEnd",
+           "customXmlDelRangeStart", "customXmlDelRangeEnd", "customXmlInsRangeStart", "customXmlInsRangeEnd",
+           "customXmlMoveFromRangeStart", "customXmlMoveFromRangeEnd", "customXmlMoveToRangeStart",
+           "customXmlMoveToRangeEnd"}
+_UNWRAP = {"ins", "moveTo"}
+_PROP_CHANGES = {"rPrChange", "pPrChange", "sectPrChange", "tblPrChange", "trPrChange", "tcPrChange",
+                 "tblGridChange", "tblPrExChange", "numberingChange"}
+
+
+def _accept(root):
+    """在一棵 XML 树上接受全部修订。返回 (插入, 删除, 格式) 处数。"""
+    ins = dele = fmt = 0
+    # 1) 表格里删除/插入的行、单元格
+    for trPr in list(root.iter(W("trPr"))):
+        for mark in trPr.findall(W("del")):
+            tr = trPr.getparent()
+            if tr is not None and tr.getparent() is not None:
+                tr.getparent().remove(tr)
+                dele += 1
+            break
+        for mark in trPr.findall(W("ins")):
+            trPr.remove(mark)
+            ins += 1
+    for tcPr in list(root.iter(W("tcPr"))):
+        if tcPr.find(W("cellDel")) is not None:
+            tc = tcPr.getparent()
+            if tc is not None and tc.getparent() is not None:
+                tc.getparent().remove(tc)
+                dele += 1
+            continue
+        for tag in ("cellIns", "cellMerge"):
+            for mark in tcPr.findall(W(tag)):
+                tcPr.remove(mark)
+                ins += 1
+    # 2) 删除了的段落标记：这一段并入下一段
+    for p in list(root.iter(W("p"))):
+        rpr = p.find(W("pPr") + "/" + W("rPr"))
+        if rpr is None:
+            continue
+        for mark in rpr.findall(W("ins")) + rpr.findall(W("moveTo")):
+            rpr.remove(mark)
+        marks = rpr.findall(W("del")) + rpr.findall(W("moveFrom"))
+        if not marks:
+            continue
+        for mark in marks:
+            rpr.remove(mark)
+        nxt = p.getnext()
+        if nxt is not None and nxt.tag == W("p") and p.getparent() is not None:
+            npr = nxt.find(W("pPr"))
+            anchor = npr
+            for child in [c for c in p if c.tag != W("pPr")]:
+                if anchor is None:
+                    nxt.insert(0, child)
+                else:
+                    anchor.addnext(child)
+                anchor = child
+            p.getparent().remove(p)
+            dele += 1
+    # 3) 文字层面的插入 / 删除 / 移动
+    for el in list(root.iter()):
+        name = _wlocal(el)
+        if name in _REMOVE and el.getparent() is not None:
+            if name in ("del", "moveFrom") and el.getparent().tag != W("rPr"):
+                dele += 1
+            el.getparent().remove(el)
+    for el in list(root.iter()):
+        name = _wlocal(el)
+        if name in _UNWRAP and el.getparent() is not None and el.getparent().tag != W("rPr") \
+                and el.getparent().tag != W("trPr"):
+            parent = el.getparent()
+            idx = parent.index(el)
+            for k, child in enumerate(list(el)):
+                parent.insert(idx + k, child)
+            parent.remove(el)
+            ins += 1
+        elif name in _UNWRAP and el.getparent() is not None and el.getparent().tag == W("rPr"):
+            el.getparent().remove(el)   # 段落标记的“已插入”记号
+    # 4) 格式修订：保留现在的格式，只去掉修订记录
+    for el in list(root.iter()):
+        if _wlocal(el) in _PROP_CHANGES and el.getparent() is not None:
+            el.getparent().remove(el)
+            fmt += 1
+    # 删除后留下的 delText / delInstrText（理论上都在 w:del 里，保险起见）
+    for el in list(root.iter(W("delText"), W("delInstrText"))):
+        el.getparent().remove(el)
+    return ins, dele, fmt
+
+
+def has_revisions(doc):
+    body = doc.element.body
+    if any(True for _ in body.iter(W("ins"), W("del"), W("moveFrom"), W("moveTo"), W("rPrChange"),
+                                   W("pPrChange"))):
+        return True
+    return any(any(True for _ in root.iter(W("ins"), W("del"))) for _, root in _blob_parts(doc))
+
+
+def accept_revisions(doc, rep):
+    total = [0, 0, 0]
+    for k, v in enumerate(_accept(doc.element.body)):
+        total[k] += v
+    for part, root in _blob_parts(doc):
+        got = _accept(root)
+        if any(got):
+            _save_blob(part, root)
+            total = [a + b for a, b in zip(total, got)]
+    # 页眉页脚
+    for rel in doc.part.rels.values():
+        if not rel.is_external and rel.reltype in (RT.HEADER, RT.FOOTER):
+            got = _accept(rel.target_part.element)
+            total = [a + b for a, b in zip(total, got)]
+    for el in list(doc.settings.element.iter(W("trackRevisions"))):
+        el.getparent().remove(el)
+    if any(total):
+        rep.count(f"接受了文档里的全部修订（插入 {total[0]} 处、删除 {total[1]} 处、格式修订 {total[2]} 处），"
+                  "并关闭了“修订”模式")
+        rep.warn("原稿带有修订痕迹，已全部接受（等同于 Word 里“审阅 → 接受所有修订”）。"
+                 "如果其中有不想要的修改（比如老师的批改建议还没看），请在原稿里逐条处理后再修正一次，"
+                 "或加 --keep-revisions 保留修订")
+    return total
+
+
+# ───────────────────────── 尾注 → 脚注 ─────────────────────────
+
+_BIB = re.compile(r"\[(?:M|C|G|N|J|D|R|S|P|A|Z|DB|CP|EB)(?:/OL)?\]")
+
+
+def endnotes_to_footnotes(doc, rep):
+    end_part = next((r.target_part for r in doc.part.rels.values()
+                     if not r.is_external and r.reltype == RT.ENDNOTES), None)
+    if end_part is None:
+        return 0
+    end_root = etree.fromstring(end_part.blob)
+    notes = {e.get(W("id")): e for e in end_root.findall(W("endnote"))
+             if e.get(W("type")) not in ("separator", "continuationSeparator", "continuationNotice")}
+    refs = [r for r in doc.element.body.iter(W("endnoteReference")) if r.get(W("id")) in notes]
+    if not refs:
+        return 0
+    fpart = xf._footnotes_part(doc, create=True)
+    froot = etree.fromstring(fpart.blob)
+    next_id = max([int(f.get(W("id"))) for f in froot.findall(W("footnote"))] + [0]) + 1
+    mapping, bib = {}, 0
+    for ref in refs:
+        old = ref.get(W("id"))
+        if old not in mapping:
+            src = notes[old]
+            fn = etree.SubElement(froot, W("footnote"))
+            fn.set(W("id"), str(next_id))
+            for child in src:
+                fn.append(copy.deepcopy(child))
+            for er in list(fn.iter(W("endnoteRef"))):
+                fr = etree.Element(W("footnoteRef"))
+                er.getparent().replace(er, fr)
+            for rs in list(fn.iter(W("rStyle"))):   # 尾注引用样式 → 上标
+                rpr = rs.getparent()
+                rpr.remove(rs)
+                if rpr.getparent().find(W("footnoteRef")) is not None:
+                    xf._set_child(rpr, "vertAlign", xf.RPR_ORDER, val="superscript")
+            if _BIB.search("".join(t.text or "" for t in fn.iter(W("t")))):
+                bib += 1
+            mapping[old] = str(next_id)
+            next_id += 1
+        new = etree.Element(W("footnoteReference"))
+        new.set(W("id"), mapping[old])
+        run = ref.getparent()
+        run.replace(ref, new)
+        rpr = run.find(W("rPr"))
+        if rpr is None:
+            rpr = OxmlElement("w:rPr")
+            run.insert(0, rpr)
+        xf._drop(rpr, "rStyle")
+        xf._set_child(rpr, "vertAlign", xf.RPR_ORDER, val="superscript")
+    for old in mapping:
+        end_root.remove(notes[old])
+    _save_blob(end_part, end_root)
+    _save_blob(fpart, froot)
+    n = len(mapping)
+    rep.count(f"尾注改为脚注（规范：注释采用脚注，注号 ①②③ 每页重排），共 {n} 条", 1)
+    if bib and bib * 2 >= n:
+        rep.warn(f"原来的 {n} 条尾注里有 {bib} 条像参考文献条目（带 [J] [M] 等标志）。已按规范改成脚注；"
+                 "如果它们其实是参考文献，应改为文末“参考文献”列表 + 正文上角标 [n] 引用")
+    return n
+
+
+# ───────────────────────── 文本框 ─────────────────────────
+
+_TEMPLATE_NOTE = re.compile(r"字号|号字|黑体|宋体|楷体|仿宋|Times New Roman|磅|行距|居中|顶格|缩进|页边距|样式|"
+                            r"段前|段后|加粗|格式|模板|此处|请在|删除本|替换", re.I)
+
+
+def _textbox_kind(container):
+    """container: run 里的 drawing / pict / AlternateContent。
+    返回 None（不是单独的文本框）或 txbxContent 元素。组合图形、绘图画布、图片里的文本框算“图”，不动。"""
+    names = {_local(e) for e in container.iter() if isinstance(e.tag, str)}
+    if "txbxContent" not in names:
+        return None
+    if names & {"pic", "chart", "wpc", "wgp", "group", "imagedata", "relIds", "graphicFrame"}:
+        return None
+    return next(e for e in container.iter() if _local(e) == "txbxContent")
+
+
+def standalone_textbox_runs(p):
+    """[(run, 容器, txbxContent)]：段落里单独的文本框（不进文本框内部去找嵌套的）。"""
+    out = []
+    for r in xf.iter_runs(p):
+        for c in r:
+            if _local(c) in ("drawing", "pict", "AlternateContent"):
+                tx = _textbox_kind(c)
+                if tx is not None:
+                    out.append((r, c, tx))
+    return out
+
+
+def unwrap_textboxes(doc, blocks, rep):
+    """正文部分（封面、声明之外）的单独文本框：像模板说明的删掉；其余把内容放回正文、紧跟在锚定段落之后。
+    返回新的 blocks。"""
+    xf.compute_zones(blocks)
+    out, deleted, moved = [], 0, 0
+    for b in blocks:
+        out.append(b)
+        if b.kind != "p" or b.zone in ("cover", "decl"):
+            continue
+        boxes = standalone_textbox_runs(b.el)
+        if not boxes:
+            continue
+        anchor = b.el
+        for run, cont, tx in boxes:
+            text = norm("".join(t.text or "" for t in tx.iter(W("t"))))
+            parent = cont.getparent()
+            if parent is not None:
+                parent.remove(cont)
+            if not text:
+                deleted += 1
+                continue
+            if _TEMPLATE_NOTE.search(text) and len(text) < 300:
+                deleted += 1
+                continue
+            for child in tx:
+                if child.tag not in (W("p"), W("tbl")):
+                    continue
+                new = copy.deepcopy(child)
+                anchor.addnext(new)
+                anchor = new
+                kind = "p" if new.tag == W("p") else "tbl"
+                t = para_text(new) if kind == "p" else ""
+                role = "blank" if kind == "p" and not norm(t) else "body" if kind == "p" else "tbl"
+                m = xf.CAPTION_RE.match(t) if kind == "p" else None
+                if m and len(norm(t)) <= 60:
+                    role = "fig_caption" if m.group(2) == "图" else "tbl_caption"
+                nb = xf.Block(new, kind, role, "文本框内容")
+                nb.zone = b.zone
+                out.append(nb)
+            moved += 1
+        # 只剩文本框的空 run 去掉
+        for r in list(xf.iter_runs(b.el)):
+            if not len([c for c in r if c.tag != W("rPr")]):
+                r.getparent().remove(r)
+        if b.role not in ("figure",) and not norm(para_text(b.el)) and not xf.has_image(b.el):
+            b.role = "blank"
+    if deleted:
+        rep.count(f"删除了正文里 {deleted} 个模板说明 / 空白文本框")
+    if moved:
+        rep.count(f"正文里 {moved} 个浮动文本框的内容放回正文（紧跟原位置），按正文格式排版")
+        rep.warn(f"有 {moved} 个浮动文本框的内容已经放回正文段落里，请看一眼位置是否合适（原来是浮在页面上的）")
+    return out
+
+
+def merge_continued_tables(doc, rep):
+    n = xf.merge_continued_tables(doc.element.body)
+    if n:
+        rep.count(f"原稿里的 {n} 处“续表”并回原表（排版后版面会变，word_tools.py refresh 会按新版面重新加续表）")
+    return n

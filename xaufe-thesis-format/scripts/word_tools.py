@@ -68,6 +68,28 @@ try {
     }
   }
   foreach ($toc in $doc.TablesOfContents) { $toc.UpdatePageNumbers() }
+  # 跨页的表格：报告“第 i 个表格从第 k 行起到了下一页”，由 Python 拆表并加“续表”（XUFE_CONT=1 时）
+  if ($env:XUFE_CONT -eq "1") {
+    $bodyStart = 0
+    if ($doc.TablesOfContents.Count -ge 1) {
+      $bs = $doc.TablesOfContents.Item(1).Range.Sections.Item(1).Index + 1
+      if ($bs -le $doc.Sections.Count) { $bodyStart = $doc.Sections.Item($bs).Range.Start }
+    }
+    $doc.Repaginate()
+    $ti = 0
+    foreach ($t in $doc.Tables) {
+      $ti++
+      if ($t.Range.Start -lt $bodyStart -or $t.Title -eq "XufeEquation" -or $t.Rows.Count -lt 3) { continue }
+      $firstPage = $t.Range.Cells.Item(1).Range.Information(3)
+      $lastPage = $t.Range.Characters.Last.Information(3)
+      if ($lastPage -le $firstPage) { continue }
+      $split = 0
+      foreach ($c in $t.Range.Cells) {
+        if ($c.RowIndex -gt 1 -and $c.ColumnIndex -eq 1 -and $c.Range.Information(3) -gt $firstPage) { $split = $c.RowIndex; break }
+      }
+      if ($split -gt 0) { "TBLSPLIT " + $ti + " " + $split + " " + $t.Rows.Count }
+    }
+  }
   $doc.Save()
   if ($env:XUFE_OUT) { $doc.ExportAsFixedFormat($env:XUFE_OUT, 17) }
   "PAGES=" + $doc.ComputeStatistics(2)
@@ -163,7 +185,7 @@ finally:
 NAMES = {"TOC": "目录", "BODY": "正文"}
 
 
-def _run_word(script, src, dst=None, timeout=300, pad=False):
+def _run_word(script, src, dst=None, timeout=300, pad=False, cont=False):
     """用 PowerShell 驱动 Word。成功返回输出文本，Word 不可用返回 None。"""
     if os.name != "nt":
         return None
@@ -171,7 +193,7 @@ def _run_word(script, src, dst=None, timeout=300, pad=False):
     if not exe:
         return None
     env = dict(os.environ, XUFE_IN=os.path.abspath(src), XUFE_OUT=os.path.abspath(dst) if dst else "",
-               XUFE_PAD="1" if pad else "0")
+               XUFE_PAD="1" if pad else "0", XUFE_CONT="1" if cont else "0")
     with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False, encoding="utf-8-sig") as fh:
         fh.write(script)
     try:
@@ -472,6 +494,107 @@ def _pad_odd_without_word(docx_path):
     return result
 
 
+_CONT_MARK = "_XufeContTable"
+
+
+def _body_tables(doc):
+    """与 Word 的 Document.Tables 顺序一致：正文里所有不嵌在别的表格、文本框里的表格（含内容控件里的）。"""
+    from xufe_format import W
+    skip = {W("tbl"), W("txbxContent")}
+    return [t for t in doc.element.body.iter(W("tbl")) if not any(a.tag in skip for a in t.iterancestors())]
+
+
+def _unsplit_tables(doc):
+    """撤掉以前加的“续表”：把续表并回原表（内容增删后要按新版面重新判断）。返回撤掉的个数。"""
+    from xufe_format import merge_continued_tables
+    return merge_continued_tables(doc.element.body)
+
+
+def _split_tables(doc, splits):
+    """splits: [(第几个顶层表格, 从第几行起到了下一页, Word 数到的行数)]（都从 1 起）。在该行前拆开，
+    下半部分重复表头、上方加“续表N”（段前分页，紧跟表格）。返回实际拆开的个数和没法拆的说明。"""
+    import copy
+    from docx.oxml import OxmlElement
+    from xufe_format import (W, CAPTION_RE, _find_style, make_run, norm, para_text, reset_ppr, set_ppr)
+    tables = _body_tables(doc)
+    st = _find_style(doc.styles.element, "caption")
+    cap_style = st.get(W("styleId")) if st is not None else "Caption"
+    used = {int(b.get(W("id"))) for b in doc.element.body.iter(W("bookmarkStart")) if (b.get(W("id")) or "").isdigit()}
+    names = {b.get(W("name")) for b in doc.element.body.iter(W("bookmarkStart"))}
+    done, skipped = 0, []
+    for ti, row, nrows in sorted(splits, reverse=True):
+        if not 1 <= ti <= len(tables):
+            continue
+        tbl = tables[ti - 1]
+        rows = tbl.findall(W("tr"))
+        if len(rows) != nrows or not 1 < row <= len(rows):   # 和 Word 数到的不是同一个表：宁可不拆
+            skipped.append(f"第 {ti} 个表格（没能和 Word 里的表格对上）")
+            continue
+        header = []
+        for tr in rows:
+            if tr.find(W("trPr") + "/" + W("tblHeader")) is None:
+                break
+            header.append(tr)
+        if not header:
+            header = rows[:1]
+        k = row - 1
+        # 不在纵向合并的单元格中间拆：往上退到一个“合并起点”行
+        def continues(tr):
+            return any(v.get(W("val")) in (None, "continue") for v in tr.iter(W("vMerge")))
+        while k > len(header) and continues(rows[k]):
+            k -= 1
+        # 表题：往上找最近的“表N …”
+        num, prev = None, tbl.getprevious()
+        for _ in range(4):
+            if prev is None or prev.tag != W("p"):
+                break
+            m = CAPTION_RE.match(para_text(prev))
+            if m and m.group(2) == "表":
+                num = para_text(prev)[:m.start(1)].strip() + "续表" + m.group(3)   # 附录里是“附录1续表1”
+                break
+            if norm(para_text(prev)):
+                break
+            prev = prev.getprevious()
+        if k <= len(header) or num is None:
+            skipped.append(f"第 {ti} 个表格" + ("（上方没找到“表N”表题）" if num is None else "（表头太高，没法拆）"))
+            continue
+        t2 = OxmlElement("w:tbl")
+        for child in tbl:
+            if child.tag in (W("tblPr"), W("tblGrid")):
+                t2.append(copy.deepcopy(child))
+        for tr in header:
+            h = copy.deepcopy(tr)
+            trPr = h.find(W("trPr"))
+            if trPr is None:
+                trPr = OxmlElement("w:trPr")
+                h.insert(0, trPr)
+            if trPr.find(W("tblHeader")) is None:
+                trPr.append(OxmlElement("w:tblHeader"))
+            t2.append(h)
+        for tr in rows[k:]:
+            t2.append(tr)
+        cap = OxmlElement("w:p")
+        reset_ppr(cap, cap_style)
+        set_ppr(cap, "keepNext")
+        set_ppr(cap, "pageBreakBefore")
+        bid = max(used | {9500}) + 1
+        used.add(bid)
+        bs, be = OxmlElement("w:bookmarkStart"), OxmlElement("w:bookmarkEnd")
+        bs.set(W("id"), str(bid))
+        while f"{_CONT_MARK}{bid}" in names:   # Word 保存时会重排书签 id，名字要另外保证不重复
+            bid += 1
+        names.add(f"{_CONT_MARK}{bid}")
+        bs.set(W("name"), f"{_CONT_MARK}{bid}")
+        be.set(W("id"), str(bid))
+        cap.append(bs)
+        cap.append(make_run(num))
+        cap.append(be)
+        tbl.addnext(cap)
+        cap.addnext(t2)
+        done += 1
+    return done, skipped
+
+
 def _render_pdf(pdf, outdir, pages):
     """PDF → PNG：每 8 页一张拼版 sheet_N.png；--page 指定的页另出大图 page_N.png。"""
     try:
@@ -519,9 +642,35 @@ def _render_pdf(pdf, outdir, pages):
 
 
 def refresh(a):
-    out = _run_word(PS_REFRESH, a.docx, a.pdf, pad=a.pad_odd)
+    from docx import Document
+    doc = Document(a.docx)
+    if not a.no_continued and _unsplit_tables(doc):
+        doc.save(a.docx)
+    out = _run_word(PS_REFRESH, a.docx, a.pdf, pad=a.pad_odd, cont=not a.no_continued)
+    cont_total, cont_skipped = 0, []
+    padded = [ln for ln in (out or "").splitlines() if ln.startswith("PADDED=")]
+    for _ in range(8):   # 拆一次可能让下半部分又跨页，反复到没有跨页的表为止
+        if out is None or a.no_continued:
+            break
+        splits = [tuple(int(x) for x in ln.split()[1:4]) for ln in out.splitlines() if ln.startswith("TBLSPLIT ")]
+        if not splits:
+            break
+        doc = Document(a.docx)
+        n, skipped = _split_tables(doc, splits)
+        cont_skipped += [x for x in skipped if x not in cont_skipped]
+        if not n:
+            break
+        doc.save(a.docx)
+        cont_total += n
+        out = _run_word(PS_REFRESH, a.docx, a.pdf, pad=a.pad_odd, cont=True)
+        padded += [ln for ln in (out or "").splitlines() if ln.startswith("PADDED=")]
+    if cont_total:
+        print(f"有表格跨页：拆开了 {cont_total} 处，下一页加了“续表N”并重复表头")
+    for x in cont_skipped:
+        print(f"{x}跨页了，但没能自动加续表，请人工处理")
     if out is not None:
         print("已用 Word 更新目录与域。")
+        out = "\n".join([ln for ln in out.splitlines() if not ln.startswith("PADDED=")] + padded)
         for line in out.splitlines():
             if line.startswith("PAGES="):
                 print(f"全文共 {line[6:]} 页")
@@ -614,6 +763,7 @@ def main():
     r.add_argument("--preview", help="预览图输出目录（需同时给 --pdf）")
     r.add_argument("--pad-odd", action="store_true", help="目录/正文若落在偶数页，在其前补一个空白页")
     r.add_argument("--page", type=int, action="append", default=[], help="另外输出该页的大图，可重复")
+    r.add_argument("--no-continued", action="store_true", help="不处理跨页表格（默认：用 Word 时自动拆表加“续表”）")
     r.set_defaults(fn=refresh)
     v = sub.add_parser("render", help="只读渲染为 PDF 与预览图（不改文件）")
     v.add_argument("docx")

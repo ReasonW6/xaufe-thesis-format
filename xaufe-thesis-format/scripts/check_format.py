@@ -396,6 +396,15 @@ def check(path, pdf=None, orig=None):
         n = norm(t)
         where = f"[{z}]“{n[:14]}”"
         if kind == "tbl":
+            cap = el.find(W + "tblPr/" + W + "tblCaption")
+            if cap is not None and cap.get(W + "val") == "XufeEquation" or (
+                    el.find(".//" + q("m:oMath")) is not None and len(el.findall(W + "tr")) <= 3):
+                c.counts["公式"] += len(el.findall(W + "tr"))
+                if z in ("body", "appendix"):
+                    for tr in el.findall(W + "tr"):
+                        if not re.search(r"[（(](附录\d+-)?\d+[)）]", "".join(t.text or "" for t in tr.iter(W + "t"))):
+                            c.bad(where + "公式", "没有编号（规范：公式按全文顺序编号（1）（2）…，放在右边行末）")
+                continue
             c.counts["表格"] += 1
             mono = any(re.search(r"consolas|courier|mono", rf.get(W + "ascii", "") or "", re.I)
                        for rf in el.iter(W + "rFonts"))
@@ -428,9 +437,9 @@ def check(path, pdf=None, orig=None):
         if blank(el):
             continue
         sname = d.style_name(d.pstyle(el))
-        if z in ("body", "appendix") and el.find(".//" + W + "tab") is None and re.match(
-                r"^[^一-鿿]*[=＝<>≤≥][^一-鿿]*[（(](附录\d+-)?\d+([.\-－]\d+)?[)）]$", t.strip()):
-            c.bad(where, "公式编号没有用制表位放到行末（规范：公式居中，编号靠右）")
+        if z in ("body", "appendix") and el.find(".//" + q("m:oMath")) is None and el.find(".//" + W + "object") is None \
+                and re.match(r"^[^一-鿿]*[=＝<>≤≥][^一-鿿]*[（(](附录\d+-)?\d+([.\-－]\d+)?[)）]$", t.strip()):
+            c.bad(where, "公式是纯文字：应使用 Word 公式（插入 → 公式），居中、编号（n）靠右")
         if re.search(r"code|代码|source|verbatim|公式|equation", sname):
             continue
         if z in ("zh", "en") and re.match(r"^(学生|指导|导师|专业|学院|姓名|班级|学号|author|tutor|student|adviser|"
@@ -508,7 +517,7 @@ def check(path, pdf=None, orig=None):
                     c.check_para(el, where, jc=["left", "both"], line=360, rule="auto", first=0)
                 else:
                     c.bad(where, "标题编号不是 1 / 1.1 / 1.1.1 形式")
-            elif re.match(r"^续?图\s*\d+([.\-－]\d+)?", t.strip()) and ("caption" in sname or "题注" in sname or len(n) <= 60 and not n.endswith("。")):
+            elif re.match(r"^(附录\w{1,3}[\s\-－]*)?续?图\s*\d+([.\-－]\d+)?", t.strip()) and ("caption" in sname or "题注" in sname or len(n) <= 60 and not n.endswith("。")):
                 c.counts["图题"] += 1
                 if re.match(r"^续?[图表]\s*\d+[.\-－]\d", t.strip()):
                     c.bad(where, "图表应全文顺序编号（图1、表1…），不用分章编号")
@@ -520,7 +529,7 @@ def check(path, pdf=None, orig=None):
                     j -= 1
                 if j >= 0 and items[j][0] == "p" and not has_pic(items[j][1]) and items[j][0] != "tbl":
                     c.bad(where, "图题上方不是图片")
-            elif re.match(r"^续?表\s*\d+([.\-－]\d+)?", t.strip()) and ("caption" in sname or "题注" in sname or len(n) <= 60 and not n.endswith("。")):
+            elif re.match(r"^(附录\w{1,3}[\s\-－]*)?续?表\s*\d+([.\-－]\d+)?", t.strip()) and ("caption" in sname or "题注" in sname or len(n) <= 60 and not n.endswith("。")):
                 c.counts["表题"] += 1
                 if re.match(r"^续?[图表]\s*\d+[.\-－]\d", t.strip()):
                     c.bad(where, "图表应全文顺序编号（图1、表1…），不用分章编号")
@@ -664,19 +673,30 @@ def check(path, pdf=None, orig=None):
     if orig:
         o = Doc(orig)
         # 编号会被统一（图2-1→图1、（2-1）→（1））、副标题标签换成破折号：比对时都抹掉
-        unify = lambda s: re.sub(r"(?<=[图表])\d+([.\-－—–]\d+)?|[（(]\d+([.\-－—–]\d+)?[)）]$|^副标题|^——|[;；,，、:：。.]", "", s)
-        out_text = unify(norm("".join(text_of(p) for p in d.body.iter(W + "p"))).lower())
+        # 文字公式会换成 Word 公式（减号变成 −、文字在 m:t 里、上下标的 ^ _ { } 和括号变成公式结构）
+        unify = lambda s: re.sub(r"[\^_{}()（）\[\]|]", "", re.sub(
+            r"(?<=[图表])\d+([.\-－—–]\d+)?|[（(]\d+([.\-－—–]\d+)?[)）]$|^副标题|^——|[;；,，、:：。.]",
+            "", s.replace("−", "-").replace("∗", "*")))
+        math_text = lambda p: "".join(t.text or "" for t in p.iter(q("m:t")))
+        out_text = unify(norm("".join(text_of(p) + math_text(p) for p in d.body.iter(W + "p"))).casefold())
         missing = []
+        template_note = re.compile(r"字号|号字|黑体|宋体|楷体|仿宋|Times New Roman|磅|行距|居中|顶格|缩进|页边距|样式|"
+                                   r"段前|段后|加粗|格式|模板|此处|请在|删除本|替换", re.I)
+        # 学校模板封面上的占位文字（换封面时当作没填）
+        cover_placeholder = re.compile(r"(题目|姓名|学号|专业|班级|教师)内容|可能存在的次段题目")
         for p in o.body.iter(W + "p"):
             t = norm(text_of(p))
+            in_box = any(etree.QName(a).localname == "txbxContent" for a in p.iterancestors())
+            if in_box and template_note.search(t):
+                continue   # 模板里的格式说明框：修正时按设计删掉
             sn = o.style_name(o.pstyle(p))
             if len(t) < 8 or sn.startswith("toc") or re.search(r"(\.{3,}|…{2,})\d*$", t) or "目录" in sn:
                 continue
             core = re.sub(r"^(第[一二三四五六七八九十\d]+章|[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[)）]|"
                           r"\d+(\.\d+)*[、.．]?|[\[［【]\d+[\]］】]|[【\[［](摘要|abstract|关键词|主题词|keywords?)[】\]］][:：]?|"
                           r"(摘要|abstract)[:：]|(关键[词字]|主题词|key\s*words?)[:：]?)", "", t, flags=re.I)
-            probe = unify(core)[:20].lower()
-            if "更新域" in t:
+            probe = unify(core)[:20].casefold()   # 不用 lower()：希腊字母 Σ 在词尾会变成 ς
+            if "更新域" in t or cover_placeholder.search(t):
                 continue
             if probe and probe not in out_text:
                 missing.append(t[:30])

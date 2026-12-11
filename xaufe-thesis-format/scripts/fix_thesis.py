@@ -21,6 +21,8 @@ from docx import Document  # noqa: E402
 from docx.oxml import OxmlElement  # noqa: E402
 from docx.oxml.ns import qn  # noqa: E402
 
+import cover  # noqa: E402
+import prepare  # noqa: E402
 import xufe_format as xf  # noqa: E402
 from xufe_format import W, norm  # noqa: E402
 
@@ -399,7 +401,9 @@ def detect(doc, blocks, forced=None):
             label, rest = m.group(1), m.group(2)
             if not rest and len(n) <= 8:
                 return "appendix_heading", "“附录”"
-            if rest and len(norm(rest)) <= 30 and rest[-1] not in END_PUNCT and (label or f.level or f.heading_look):
+            # “附录1表1 …”“附录1图2 …”是附录里的图表题（规范：附录图表编号前加“附录1”），不是附录标题
+            if rest and len(norm(rest)) <= 30 and rest[-1] not in END_PUNCT and (label or f.level or f.heading_look) \
+                    and not re.match(r"^[-－]?\s*续?[图表]\s*\d", rest):
                 return "appendix_heading", "SPLIT_APPX"
         if c in ("致谢", "谢辞", "致谢词", "鸣谢", "后记") and (zone not in ("cover", "decl", "toc") or zone == "decl" and h1_count):
             return "ack_heading", "“致谢”"
@@ -761,6 +765,8 @@ def main():
     ap.add_argument("--roles", help="JSON 文件 {\"编号\": \"role\"}，批量指定角色")
     ap.add_argument("--report", help="报告输出路径（默认 输出文件名_格式报告.md）")
     ap.add_argument("--keep-heading-numbers", action="store_true", help="不重排标题编号")
+    ap.add_argument("--keep-revisions", action="store_true", help="不接受修订痕迹（默认全部接受，等同 Word“接受所有修订”）")
+    ap.add_argument("--keep-cover", action="store_true", help="封面保持原版式（默认换成学校 2027 届封皮模板的版式，内容照搬）")
     ap.add_argument("--list-roles", action="store_true", help="列出可用的 role")
     a = ap.parse_args()
 
@@ -784,6 +790,12 @@ def main():
         sys.exit(f"未知的 role: {bad}（用 --list-roles 查看）")
 
     doc = Document(a.input)
+    rep = xf.Report()
+    # 先接受修订、把尾注换成脚注：识别结构要看定稿后的文字
+    if not a.keep_revisions and prepare.has_revisions(doc):
+        prepare.accept_revisions(doc, rep)
+    prepare.endnotes_to_footnotes(doc, rep)
+    prepare.merge_continued_tables(doc, rep)
     blocks = detect(doc, extract_blocks(doc), forced)
     if a.outline or not a.output:
         print(outline(blocks))
@@ -793,8 +805,11 @@ def main():
     if os.path.abspath(a.output) == os.path.abspath(a.input):
         sys.exit("输出文件不能与输入相同，原文件需要保留")
 
-    rep = xf.Report()
     blocks = add_declaration(restructure(doc, blocks, rep), rep)
+    blocks = prepare.unwrap_textboxes(doc, blocks, rep)
+    if not a.keep_cover:
+        xf.compute_zones(blocks)
+        blocks = cover.replace(doc, blocks, rep)
     relocate_captions(blocks, rep)
     xf.format_document(doc, blocks, rep, renumber=not a.keep_heading_numbers)
     os.makedirs(os.path.dirname(os.path.abspath(a.output)), exist_ok=True)
