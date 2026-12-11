@@ -734,7 +734,7 @@ def add_declaration(blocks, rep):
 
 
 def normalize_decl_sign(blocks, rep):
-    """声明页签名区统一成 2027 届封皮模板的写法（签名、专业、学号、日期四行靠右）。
+    """声明页签名区统一成 2027 届封皮模板的写法（签名、专业、学号、日期四行左对齐放在右侧）。
     只在每一行都认得出时改；专业、学号照搬原来填的内容。"""
     signs = [b for b in blocks if b.role == "decl_sign"]
     if not signs:
@@ -771,7 +771,7 @@ def normalize_decl_sign(blocks, rep):
             nb = xf.Block(p, "p", "decl_sign")
             blocks.insert(k, nb)
             signs.append(nb)
-    rep.count("声明页签名区统一成学校封皮模板的写法（签名、专业、学号、日期四行靠右）")
+    rep.count("声明页签名区统一成学校封皮模板的写法（签名、专业、学号、日期四行左对齐放在右侧）")
 
 
 def relocate_captions(blocks, rep):
