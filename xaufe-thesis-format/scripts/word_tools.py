@@ -22,6 +22,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _deps  # noqa: E402,F401  工作区里 .xaufe-deps 的依赖
 
 PS_REFRESH = r'''
 $ErrorActionPreference = "Stop"

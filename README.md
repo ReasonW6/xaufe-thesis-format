@@ -38,6 +38,8 @@
    python -m pip install python-docx lxml pymupdf
    ```
 
+   也可以在你放论文的文件夹里运行 `python <skills 目录>/xaufe-thesis-format/scripts/check_env.py`：它会检查环境，缺的依赖装进这个文件夹下的 `.xaufe-deps`，不动系统 Python。AI 助手每次开工前也会先跑一遍它。
+
 4. **检查**：运行下面的命令，能打印出帮助说明就装好了：
 
    ```bash

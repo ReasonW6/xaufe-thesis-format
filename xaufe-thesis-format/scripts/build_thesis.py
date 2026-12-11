@@ -14,6 +14,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _deps  # noqa: E402,F401  工作区里 .xaufe-deps 的依赖
 
 from docx import Document  # noqa: E402
 from docx.oxml import OxmlElement  # noqa: E402
@@ -122,7 +123,7 @@ class Builder:
             self.para("decl_body", t, inline=False)
         for _ in range(4):
             self.para("blank")
-        for t in xf.decl_sign_lines(self.meta.get("major", ""), self.meta.get("student_id", "")):
+        for t in xf.decl_sign_lines():
             xf.decl_sign_layout(self.para("decl_sign", t, inline=False))
 
     # ── 正文各类块 ──

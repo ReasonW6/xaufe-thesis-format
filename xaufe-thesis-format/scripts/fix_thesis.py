@@ -16,6 +16,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _deps  # noqa: E402,F401  工作区里 .xaufe-deps 的依赖
 
 from docx import Document  # noqa: E402
 from docx.oxml import OxmlElement  # noqa: E402
@@ -711,15 +712,13 @@ def reorder_parts(doc, blocks, rep):
 
 
 def add_declaration(blocks, rep):
-    """原稿没有独创性声明页时，按学校模板补在封面之后（签名、日期留给本人）。"""
+    """原稿没有独创性声明页时，按学校模板补在封面之后（签名、专业、学号、日期留给本人）。"""
     if any(b.role == "decl_title" for b in blocks):
         return blocks
     xf.compute_zones(blocks)
-    info = " ".join(b.text for b in blocks if b.role == "cover_info")
-    got = [re.search(k + r"[\s　]*[:：][\s　]*(\S+)", info) for k in (r"专[\s　]*业", r"学[\s　]*号")]
     lines = [("decl_title", "西安财经大学"), ("decl_title", "本科毕业论文（设计）独创性及知识产权声明")]
     lines += [("decl_body", t) for t in xf.DECLARATION] + [("blank", "")] * 4
-    lines += [("decl_sign", t) for t in xf.decl_sign_lines(*[m.group(1) if m else "" for m in got])]
+    lines += [("decl_sign", t) for t in xf.decl_sign_lines()]   # 专业、学号留给本人填写
     k = next((i for i, b in enumerate(blocks) if b.zone != "cover"), len(blocks))
     anchor = blocks[k].el if k < len(blocks) else blocks[-1].el.getparent().find(W("sectPr"))
     new = []
