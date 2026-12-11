@@ -1288,8 +1288,8 @@ def decl_sign_lines(major="", sid=""):
 
 
 def decl_sign_layout(p):
-    """签名区放在页面右侧、四行左边对齐，行距加大，留出手写签名和日期的位置。"""
-    set_ppr(p, "spacing", before=0, after=0, line=480, lineRule="auto")
+    """签名区放在页面右侧、四行左边对齐；行距照模板（1.4 倍），冒号后、“年”前留出手写的空白。"""
+    set_ppr(p, "spacing", before=0, after=0, line=336, lineRule="auto")
     set_ppr(p, "ind", left=5100, right=0, firstLine=0, firstLineChars=0)
     set_ppr(p, "jc", val="left")
 
