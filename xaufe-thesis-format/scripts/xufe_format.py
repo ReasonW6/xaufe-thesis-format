@@ -1282,12 +1282,15 @@ DECLARATION = [
 
 
 def decl_sign_lines(major="", sid=""):
-    return ("毕业论文签名：", "专　　业：" + major, "学　　号：" + sid, "日　　期：　　　年　　月　　日")
+    """签名区照 2027 届封皮模板：签名、专业、学号三行加一行日期，整块靠右；空着的地方留出手写位置。"""
+    blank = "　" * 5
+    return ("毕业论文签名：" + blank, "专业：" + (major or blank), "学号：" + (sid or blank), "　　年　　月　　日")
 
 
 def decl_sign_layout(p):
-    set_ppr(p, "spacing", before=0, after=0, line=480, lineRule="auto")
-    set_ppr(p, "ind", left=4400, firstLine=0, firstLineChars=0)
+    set_ppr(p, "spacing", before=0, after=0, line=336, lineRule="auto")
+    set_ppr(p, "ind", left=0, right=0, firstLine=0, firstLineChars=0)
+    set_ppr(p, "jc", val="right")
 
 
 # ───────────────────────── 空行规则 ─────────────────────────

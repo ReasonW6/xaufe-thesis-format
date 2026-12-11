@@ -13,64 +13,43 @@
 
 ## 安装
 
-### 让 AI 助手帮你装（推荐）
+### 让 AI 助手装
 
-把下面这句话发给你的 AI 助手（Claude Code、Codex、Cursor、Gemini CLI、Copilot、OpenCode 等能读写本机文件的都可以）：
+把这句话发给你的 AI 助手（Claude Code、Codex、Cursor、Gemini CLI 等）：
 
 ```text
 请帮我安装 skill：https://github.com/ReasonW6/xaufe-thesis-format
 ```
 
-它会读到下面这一节，照着装好。
+### 自己装
 
-### 给 AI 助手的安装步骤
+1. **下载安装包**：从 [Releases](https://github.com/ReasonW6/xaufe-thesis-format/releases/latest) 下载 `xaufe-thesis-format.skill`。它其实是一个 zip，改不改后缀都能解压。
+2. **解压到 skills 目录**：解压后得到一个 `xaufe-thesis-format` 文件夹，把它整个放进你所用工具的 skills 目录：
 
-> 如果你是 AI 助手，用户让你安装这个 skill，请按下面做，做完把装好的路径告诉用户。
-
-1. **选目录**：按你自己是哪个工具，选个人（用户级）skills 目录。
-
-   | 工具 | 个人 skills 目录 |
+   | 工具 | skills 目录 |
    | --- | --- |
    | Claude Code | `~/.claude/skills/` |
-   | Codex、Cursor、Gemini CLI、GitHub Copilot、OpenCode 等 | `~/.agents/skills/`（各家都读这个通用目录） |
+   | Codex、Cursor、Gemini CLI、GitHub Copilot、OpenCode 等 | `~/.agents/skills/` |
 
-   Windows 下 `~` 是 `%USERPROFILE%`。用户只想在某个项目里用，就换成项目里的 `.claude/skills/` 或 `.agents/skills/`。
-
-2. **下载并解压**：安装包是 `https://github.com/ReasonW6/xaufe-thesis-format/releases/latest/download/xaufe-thesis-format.skill`，本质是一个 zip，里面是一个 `xaufe-thesis-format/` 文件夹。解压到上一步的目录，最终路径应当是 `<skills 目录>/xaufe-thesis-format/SKILL.md`，不要多套一层目录。
-
-   macOS / Linux：
+   `~` 是用户目录，Windows 上就是 `C:\Users\你的用户名`。放好后应当能看到 `skills 目录/xaufe-thesis-format/SKILL.md`；如果中间多了一层文件夹（比如 `xaufe-thesis-format/xaufe-thesis-format/SKILL.md`），把里面那层挪出来。
+3. **装 Python 依赖**：需要 Python 3，在终端里运行：
 
    ```bash
-   DIR=~/.agents/skills   # Claude Code 改成 ~/.claude/skills
-   mkdir -p "$DIR"
-   curl -L -o /tmp/xaufe-thesis-format.zip https://github.com/ReasonW6/xaufe-thesis-format/releases/latest/download/xaufe-thesis-format.skill
-   unzip -o /tmp/xaufe-thesis-format.zip -d "$DIR"
+   python -m pip install python-docx lxml pymupdf
    ```
 
-   Windows PowerShell：
+4. **检查**：运行下面的命令，能打印出帮助说明就装好了：
 
-   ```powershell
-   $dir = "$env:USERPROFILE\.agents\skills"   # Claude Code 改成 "$env:USERPROFILE\.claude\skills"
-   New-Item -ItemType Directory -Force $dir | Out-Null
-   Invoke-WebRequest https://github.com/ReasonW6/xaufe-thesis-format/releases/latest/download/xaufe-thesis-format.skill -OutFile "$env:TEMP\xaufe-thesis-format.zip"
-   Expand-Archive "$env:TEMP\xaufe-thesis-format.zip" -DestinationPath $dir -Force
+   ```bash
+   python ~/.agents/skills/xaufe-thesis-format/scripts/check_format.py --help
    ```
 
-   装了 Node.js 的话，也可以用 `npx skills add ReasonW6/xaufe-thesis-format`（[skills CLI](https://github.com/vercel-labs/skills)，会按当前工具放到对的目录）。
-
-3. **装依赖**：`python -m pip install python-docx lxml pymupdf`（`pymupdf` 可选，用于预览图和 PDF 自检）。
-4. **检查**：运行 `python <skills 目录>/xaufe-thesis-format/scripts/check_format.py --help`，能打印帮助就说明脚本可用。
-5. **告诉用户**：装在了哪里；需要重开 AI 助手（或开一个新会话），skill 才会被加载。
-
-### Claude 网页版 / 桌面端
-
-1. 从 [Releases](https://github.com/ReasonW6/xaufe-thesis-format/releases) 下载最新的 `xaufe-thesis-format.skill`。
-2. 确认设置里的“代码执行和文件创建”已打开（skill 要靠它跑脚本）。
-3. 在 Skills 设置里选择上传 skill，把 `.skill` 文件拖进去，然后在技能列表里把它打开。
+   （路径换成你实际放的位置。）
+5. **重开 AI 助手**（或新开一个会话），skill 才会被加载。
 
 ### 不用 AI
 
-- **空白模板**：下载 [西财本科毕业论文模板](https://github.com/ReasonW6/xaufe-thesis-format/releases/latest/download/xaufe-thesis-template.docx)（`xaufe-thesis-template.docx`），直接在 Word 里写。新段落用“论文正文”样式，标题用“标题 1 / 2 / 3”，图题表题用“题注”；写完在目录上右键 →“更新域”→“更新整个目录”。
+- **空白模板**：下载 [西财本科毕业论文模板](https://github.com/ReasonW6/xaufe-thesis-format/releases/latest/download/xaufe-thesis-template.docx)，直接在 Word 里写。新段落用“论文正文”样式，标题用“标题 1 / 2 / 3”，图题表题用“题注”；写完在目录上右键 →“更新域”→“更新整个目录”。
 - **自己跑脚本**：见下面的“怎么用”。
 
 ## 运行依赖

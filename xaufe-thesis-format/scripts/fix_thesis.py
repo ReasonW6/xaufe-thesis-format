@@ -733,6 +733,47 @@ def add_declaration(blocks, rep):
     return blocks[:k] + new + blocks[k:]
 
 
+def normalize_decl_sign(blocks, rep):
+    """声明页签名区统一成 2027 届封皮模板的写法（签名、专业、学号、日期四行靠右）。
+    只在每一行都认得出时改；专业、学号照搬原来填的内容。"""
+    signs = [b for b in blocks if b.role == "decl_sign"]
+    if not signs:
+        return
+    major = sid = ""
+    for b in signs:
+        t = xf.para_text(b.el)
+        m = re.match(r"^[\s　]*(签[\s　]*名|毕业论文签名|作者签名|学生签名|专[\s　]*业|学[\s　]*号|日[\s　]*期)[\s　]*[:：][\s　]*(.*)$", t)
+        if m:
+            v = m.group(2).strip().strip("　")
+            if "专" in m.group(1):
+                major = v
+            elif "学" in m.group(1) and "签" not in m.group(1):
+                sid = v
+            continue
+        if not re.fullmatch(r"[\s　X\dx]*年[\s　X\dx]*月[\s　X\dx]*日[\s　]*", t):
+            return
+    lines = xf.decl_sign_lines(major, sid)
+    if [xf.para_text(b.el) for b in signs] == list(lines):
+        return
+    for b, t in zip(signs, lines):
+        xf.set_para_text(b.el, t)
+        xf.decl_sign_layout(b.el)
+    for b in signs[len(lines):]:
+        xf.set_para_text(b.el, "")
+    if len(signs) < len(lines):
+        anchor = signs[-1].el
+        for t in lines[len(signs):]:
+            p = xf.new_para(xf.make_run(t))
+            xf.decl_sign_layout(p)
+            anchor.addnext(p)
+            anchor = p
+            k = blocks.index(signs[-1]) + 1
+            nb = xf.Block(p, "p", "decl_sign")
+            blocks.insert(k, nb)
+            signs.append(nb)
+    rep.count("声明页签名区统一成学校封皮模板的写法（签名、专业、学号、日期四行靠右）")
+
+
 def relocate_captions(blocks, rep):
     """图题挪到图下方、表题挪到表上方（识别阶段用 ⚠ 标出了位置不对的题注）。"""
     for b in [x for x in blocks if x.why.startswith("⚠ 图题") or x.why.startswith("⚠ 表题")]:
@@ -807,6 +848,7 @@ def main():
 
     blocks = add_declaration(restructure(doc, blocks, rep), rep)
     blocks = prepare.unwrap_textboxes(doc, blocks, rep)
+    normalize_decl_sign(blocks, rep)
     if not a.keep_cover:
         xf.compute_zones(blocks)
         blocks = cover.replace(doc, blocks, rep)
