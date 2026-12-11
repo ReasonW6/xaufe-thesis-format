@@ -95,7 +95,7 @@ python check_format.py 论文.docx                        # 格式自检
   - 正文里的浮动文本框：模板里的格式说明框删掉，有内容的放回正文。
 - **自检**：独立的检查脚本，列出仍不合规的地方。
 
-`examples/` 里有一份样例论文和它的 PDF 预览（在 Microsoft Word 中排版、逐页核对过）。
+`examples/` 里有一份样例论文和它的 PDF 预览（在 Microsoft Word 中排版、逐页核对过），`examples/源稿/` 是生成它的 Markdown 内容，可以用 `build_thesis.py` 重新生成。
 
 ## 环境差异
 
@@ -112,5 +112,5 @@ xaufe-thesis-format/
 ├── scripts/            # 格式引擎、修正、生成、自检、公式转换、Word/LibreOffice 工具
 ├── references/         # 规范要点、规范原文、内容写法
 └── assets/             # 空白模板、校徽、示例内容
-examples/               # 样例论文和 PDF 预览
+examples/               # 样例论文、PDF 预览和它的 Markdown 源稿
 ```

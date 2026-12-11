@@ -1034,10 +1034,15 @@ def renumber_references(blocks, rep):
 
 
 CITE_RE = re.compile(r"[\[［]\d+(?:\s*[-–~,，]\s*\d+)*[\]］]")
+# 带逗号的方括号紧挨着这些字样时是数值区间（“取值区间[1,2]”“x∈[1,2]”“[1,2]之间”），不当文献引用
+_INTERVAL_BEFORE = re.compile(r"(区间|范围|∈|∉|取值|属于|[=＝≤≥<>＜＞])\s*(为|是|在|于|[:：])?\s*$")
+_INTERVAL_AFTER = re.compile(r"^\s*(区间|之间|范围)")
 
 
 def superscript_citations(p, rep):
-    """正文中的 [1]、[2-4] 引用标注改为上角标（规范：参考文献采用实引方式，用上角标标注）。"""
+    """正文中的 [1]、[2-4] 引用标注改为上角标（规范：参考文献采用实引方式，用上角标标注）。
+    数字超出参考文献条数的（如 [0,1]）、上下文像数值区间的不改；带 vertAlign 的 run 不动
+    （build_thesis 把转义的 \\[ \\] 单独放进标了 vertAlign=baseline 的 run，用来明确写区间）。"""
     for r in list(iter_runs(p)):
         ts = r.findall(W("t"))
         if len(ts) != 1 or len(r) > 2 or r.find(W("rPr") + "/" + W("vertAlign")) is not None:
@@ -1048,6 +1053,12 @@ def superscript_citations(p, rep):
             nums = [int(x) for x in re.findall(r"\d+", m.group(0))]
             if not all(1 <= x <= rep.ref_count for x in nums):
                 continue  # 像区间 [0,1] 这种不是文献引用
+            if re.search(r"[,，]", m.group(0)) and (_INTERVAL_BEFORE.search(text[:m.start()])
+                                                    or _INTERVAL_AFTER.match(text[m.end():])):
+                ctx = norm(text[max(0, m.start() - 8):m.end() + 4])
+                rep.warn(f"正文里的“{ctx}”中，{m.group(0)} 前后像数值区间，按区间处理、没有改成引用上角标；"
+                         r"若其实是文献引用，请调整上下文；内容 Markdown 里区间可以写成 \[1,2\] 明确表示")
+                continue
             pieces += [(text[pos:m.start()], False), (m.group(0), True)]
             pos = m.end()
         if not pieces:

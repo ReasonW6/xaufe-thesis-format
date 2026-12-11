@@ -5,6 +5,9 @@
 
 - 沿样式继承链（docDefaults → 样式 → 直接格式，含主题字体）算出每段的实际字体、字号、行距、缩进、对齐，
   对照规范检查各部分标题、正文、图表题、三线表、参考文献、页边距、页码、页眉、脚注编号、装订顺序。
+- 先文后图、先文后表：每个图N、表N、附录N图/表M 在它前面的正文里按编号提到过（“见下表”不算）；
+  参考文献实引：每条文献在正文里都引用过，上角标序号不超过文献条数。
+- 等宽字体的段落（代码）不按正文查；正文和表格里孤立的正体单个字母（像写成正体的变量）列在“提醒”里。
 - 给 --pdf（word_tools.py refresh 导出的）时，再检查每个部分是否另起一页、有没有“错误！未找到引用源”之类的域错误。
 - 给 --orig（修正前的原稿）时，检查原稿里的段落文字在成品里是否都还在。
 
@@ -120,7 +123,7 @@ class Doc:
             levels += [s.find(W + "rPr") for s in self.chain(rs.get(W + "val"))]
         if r is not None:
             levels.append(r.find(W + "rPr"))
-        fonts, out = {}, {"sz": None, "b": False, "vert": None}
+        fonts, out = {}, {"sz": None, "b": False, "i": False, "vert": None}
         for lv in levels:
             if lv is None:
                 continue
@@ -138,6 +141,9 @@ class Doc:
             b = lv.find(W + "b")
             if b is not None:
                 out["b"] = b.get(W + "val") not in ("0", "false")
+            it = lv.find(W + "i")
+            if it is not None:
+                out["i"] = it.get(W + "val") not in ("0", "false")
             va = lv.find(W + "vertAlign")
             if va is not None:
                 out["vert"] = va.get(W + "val")
@@ -183,7 +189,7 @@ class Checker:
             if not t.strip():
                 continue
             f = self.d.rpr(p, r)
-            if f["vert"]:          # 上下标（引用序号、脚注号）
+            if f["vert"] in ("superscript", "subscript"):   # 上下标（引用序号、脚注号）
                 continue
             if CJK.search(t) and east and f["east"] != east:
                 self.bad(where, f"中文字体 {f['east']}，应为 {east}（“{t[:10]}”）")
@@ -263,6 +269,134 @@ def has_pic(p):
                for e in p.iter() if isinstance(e.tag, str)) or p.find(".//" + W + "object") is not None
 
 
+MONO = re.compile(r"consolas|courier|menlo|monaco|mono\b|source code|fira code|cascadia|lucida console|"
+                  r"inconsolata|等宽", re.I)
+
+
+def is_code(d, p):
+    """代码段落：六成以上的文字是等宽字体（build_thesis 的代码块、修正时原样保留的代码）。不按正文查格式。"""
+    mono = total = 0
+    for r in runs_of(p):
+        n = len("".join(x.text or "" for x in r.findall(W + "t")).strip())
+        if not n:
+            continue
+        total += n
+        if MONO.search(str(d.rpr(p, r)["latin"] or "")):
+            mono += n
+    return total > 0 and mono >= total * 0.6
+
+
+# —— 先文后图、先文后表：图N、表N、附录N图/表M 在它前面的正文里按编号提到过 ——
+CAPTION = re.compile(r"^(?:附录\s*([0-9A-Za-z一二三四五六七八九十]{1,3})\s*[-－]?\s*)?(续?)(图|表)\s*(\d+)(?![\d.．\-－])")
+CITE_LABEL = re.compile(r"(?:附录\s*([0-9A-Za-z一二三四五六七八九十]{1,3})\s*[-－—]?\s*)?(图|表)\s*(\d+)(?![\d.．])")
+CITE_MORE = re.compile(r"\s*(以及|、|，|,|和|与|及|或|至|到|~|～|—|–|-)\s*(?:(图|表)\s*)?(\d+)(?![\d.．])")
+
+
+def figure_table_mentions(text):
+    """一段正文里按编号提到的图表：{(附录号或"", "图"/"表", 编号)}。
+    “图1、2”“图1和图2”“图1～图3”都认；“图12”不会算成“图1”；“附录1表1”不算正文的“表1”。"""
+    out = set()
+    for m in CITE_LABEL.finditer(text):
+        app, kind, n = m.group(1) or "", m.group(2), int(m.group(3))
+        out.add((app, kind, n))
+        pos = m.end()
+        while True:
+            more = CITE_MORE.match(text, pos)
+            if not more or more.group(2) and more.group(2) != kind:
+                break
+            k = int(more.group(3))
+            if more.group(1) in ("至", "到", "~", "～", "—", "–", "-") and n < k <= n + 50:
+                out.update((app, kind, x) for x in range(n + 1, k + 1))
+            else:
+                out.add((app, kind, k))
+            n, pos = k, more.end()
+    return out
+
+
+# —— 参考文献实引：正文里的 [n] 上角标 ——
+CITE_NUMS = re.compile(r"[\[［]\s*(\d+(?:\s*[-–~,，、]\s*\d+)*)\s*[\]］]")
+
+
+def cited_numbers(s):
+    out = set()
+    for m in CITE_NUMS.finditer(s):
+        for part in re.split(r"\s*[,，、]\s*", m.group(1)):
+            rng = re.fullmatch(r"(\d+)\s*[-–~]\s*(\d+)", part)
+            if rng and int(rng.group(1)) <= int(rng.group(2)) <= int(rng.group(1)) + 100:
+                out.update(range(int(rng.group(1)), int(rng.group(2)) + 1))   # [2-4]
+            else:
+                out.update(int(x) for x in re.findall(r"\d+", part))
+    return out
+
+
+# —— 变量斜体：孤立的单个拉丁字母、正体、不在 Word 公式里，多半是写成正体的变量 ——
+# 不算变量的：前后紧挨字母数字或连接符（Top-K、t/s、C++）、跟在数字后（5 s、10 m，单位）、
+# 括号或引号里单独一个字母（“（s）”单位、“（a）”序号）、序号“a）”、
+# 前后是英文单词（“Model S”“A Survey”）、规范规定用正体的 d、e、T，以及常见的类别名、简称
+_VAR_JOIN = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./\\'’&@#*%^")
+_VAR_NOUN_AFTER = re.compile(
+    r"^\s?(股|语言|端|站|轮|类|级|型|版|盘|恤|光|射线|线|字|世代|位|档|公司|企业|集团|银行|医院|大学|学院|学校|"
+    r"城市|省|市|县|区|镇|村|厂|国|方|组|队|班|卡|证|照|计划|方案|项目|产品|品牌|超|店|社区|小区|楼|栋|座|门|号|"
+    r"系列|款|调|族|题|点|岗|部|科|局|股份|单元|区域|地块)")
+_VAR_NOUN_BEFORE = re.compile(
+    r"(附录|样本|方案|组|类|型|版|款|期|批|厂|题|项|选项|情形|情况|模式|阶段|产品|企业|公司|集团|银行|医院|学校|大学|"
+    r"城市|地区|省|市|县|区|村|部门|岗位|用户|客户|人员|同学|学生|老师|教师|先生|女士|小姐|某|维生素|字母|代号|"
+    r"编号|等级|级别|评级|血型|型号|档次|区域|片区|楼|座|栋|单元|班|队|"
+    r"微分号|微分符号|自然底数|底数|转置|转置符号|虚数单位)\s?$")
+
+
+def char_flags(d, p):
+    """段落逐字：[(字符, 斜体, 上下标, 等宽)]。Word 公式（m:oMath）记成一个占位符，不当字母。"""
+    out = []
+    m_ns = "{%s}" % NS["m"]
+    for el in p.iter(W + "r", m_ns + "oMath"):
+        if el.tag == m_ns + "oMath":
+            if not any(a.tag == m_ns + "oMath" for a in el.iterancestors()):
+                out.append(("∎", False, False, False))
+            continue
+        if any(etree.QName(a).localname in ("txbxContent", "del", "oMath") for a in el.iterancestors()):
+            continue
+        f = d.rpr(p, el)
+        mono = bool(MONO.search(str(f["latin"] or "")))
+        vert = f["vert"] in ("superscript", "subscript")
+        for x in el:
+            if x.tag == W + "t":
+                out += [(ch, f["i"], vert, mono) for ch in (x.text or "")]
+            elif x.tag in (W + "tab", W + "br"):
+                out.append((" ", False, False, False))
+    return out
+
+
+def upright_variables(d, p):
+    """段落里像变量却是正体的单个字母，返回 [上下文片段]。"""
+    chars = char_flags(d, p)
+    s = "".join(c[0] for c in chars)
+    hits = []
+    for k, (ch, ital, vert, mono) in enumerate(chars):
+        if not ("A" <= ch <= "Z" or "a" <= ch <= "z") or ital or vert or mono:
+            continue
+        prev = s[k - 1] if k else ""
+        nxt = s[k + 1] if k + 1 < len(s) else ""
+        before, after = s[:k], s[k + 1:]
+        if prev in _VAR_JOIN or nxt in _VAR_JOIN or after.startswith("++"):   # C++、C#
+            continue
+        if re.search(r"\d\s?$", before):                                # 5 s、10 m：单位
+            continue
+        b0 = before.rstrip()[-1:] if before.strip() else ""
+        a0 = after.lstrip()[:1]
+        if (b0, a0) in (("（", "）"), ("(", ")"), ("[", "]"), ("［", "］"), ("“", "”"), ("‘", "’"), ('"', '"'),
+                        ("'", "'"), ("〈", "〉")):
+            continue                                                    # （s）（a）“A”[J]
+        if a0 in ("）", ")") or not before.strip() and a0 in (".", "．", "、"):
+            continue                                                    # 序号 a）、段首的 a.
+        if re.search(r"[A-Za-z]{2,}\s$", before) or re.match(r"^\s[A-Za-z]{2,}", after):
+            continue                                                    # 英文短语、型号
+        if _VAR_NOUN_AFTER.match(after) or _VAR_NOUN_BEFORE.search(before):
+            continue                                                    # A 股、C 语言、样本A、附录A
+        hits.append(re.sub(r"\s+", " ", s[max(0, k - 6):k + 7]).strip())
+    return hits
+
+
 def check(path, pdf=None, orig=None):
     d = Doc(path)
     c = Checker(d)
@@ -286,7 +420,7 @@ def check(path, pdf=None, orig=None):
         return re.match(r"^1\s*\S", t.strip()) and d.ppr(el)["outline"] == 0 and not is_toc_entry(el)
     for kind, el, t in items:
         n = norm(t)
-        if kind == "p" and is_toc_entry(el):
+        if kind == "p" and (is_toc_entry(el) or is_code(d, el)):
             pass
         elif kind == "p":
             if n == "摘要":
@@ -444,6 +578,9 @@ def check(path, pdf=None, orig=None):
         if blank(el):
             continue
         sname = d.style_name(d.pstyle(el))
+        if is_code(d, el):
+            c.counts["代码段(跳过)"] += 1
+            continue
         if z in ("body", "appendix") and el.find(".//" + q("m:oMath")) is None and el.find(".//" + W + "object") is None \
                 and re.match(r"^[^一-鿿]*[=＝<>≤≥][^一-鿿]*[（(](附录\d+-)?\d+([.\-－]\d+)?[)）]$", t.strip()):
             c.bad(where, "公式是纯文字：应使用 Word 公式（插入 → 公式），居中、编号（n）靠右")
@@ -588,6 +725,61 @@ def check(path, pdf=None, orig=None):
         elif z == "decl" and "独创性" in n:
             c.check_font(el, where, SONG, None, 22, bold=True)
             c.check_para(el, where, jc="center")
+    # —— 先文后图表、参考文献实引、变量斜体（正文和附录） ——
+    mentions, captions = [], []                 # (下标, 这段按编号提到的图表)；(下标, 图表题的编号)
+    cited, cited_sup, var_hits = set(), set(), []
+    for i, (kind, el, t) in enumerate(items):
+        z = zones[i]
+        if z not in ("body", "appendix"):
+            continue
+        if kind == "tbl":
+            cap = el.find(W + "tblPr/" + W + "tblCaption")
+            if cap is not None and cap.get(W + "val") == "XufeEquation" or (
+                    el.find(".//" + q("m:oMath")) is not None and len(el.findall(W + "tr")) <= 3):
+                continue
+            paras = [p for p in el.iter(W + "p") if not is_code(d, p)]
+        else:
+            paras = [el] if not blank(el) and not is_code(d, el) else []
+        for p in paras:
+            pt = text_of(p)
+            flags = char_flags(d, p)
+            cited |= cited_numbers(pt)
+            cited_sup |= cited_numbers("".join(ch if vert else " " for ch, _, vert, _ in flags))
+            sname = d.style_name(d.pstyle(p))
+            cm = CAPTION.match(pt.strip()) if kind == "p" else None
+            if cm and ("caption" in sname or "题注" in sname or len(norm(pt)) <= 60 and not norm(pt).endswith("。")):
+                if not cm.group(2):         # 续表沿用原表的编号
+                    captions.append((i, (cm.group(1) or "", cm.group(3), int(cm.group(4)))))
+                continue                    # 图表题自己不算引用
+            mentions.append((i, figure_table_mentions(pt)))
+            if kind == "tbl" or (d.ppr(p)["outline"] is None and not sname.startswith("heading")):
+                var_hits += upright_variables(d, p)
+    for cap_i, (app, kind, num) in captions:
+        label = f"附录{app}{kind}{num}" if app else f"{kind}{num}"
+        if any((app, kind, num) in got for i, got in mentions if i < cap_i):
+            continue
+        where = f"[{zones[cap_i]}]“{norm(items[cap_i][2])[:14]}”"
+        if any((app, kind, num) in got for i, got in mentions if i > cap_i):
+            c.bad(where, f"正文在{kind}后面才提到“{label}”：规范要求先文后{kind}，引{kind}用语（如“×××见{label}”）"
+                         f"要在{kind}之前")
+        else:
+            c.bad(where, f"正文里没有按编号提到“{label}”：规范要求先文后{kind}，{kind}前要有“×××见{label}”"
+                         f"这样的引{kind}用语（“见下{kind}”“见附{kind}”不算）")
+    if ref_n:
+        missing = [k for k in range(1, ref_n + 1) if k not in cited]
+        if missing:
+            c.bad("参考文献", f"{'、'.join(f'[{k}]' for k in missing[:12])}{'…' if len(missing) > 12 else ''} "
+                          "在正文中没有引用（规范：参考文献采用实引方式，在文中用上角标标注序号）")
+        extra = sorted(k for k in cited_sup if k > ref_n)
+        if extra:
+            c.bad("参考文献", f"正文上角标引用了 {'、'.join(f'[{k}]' for k in extra[:12])}，但参考文献只有 {ref_n} 条")
+    if var_hits:
+        uniq = list(dict.fromkeys(var_hits))
+        c.notes.append(f"有 {len(var_hits)} 处单个英文字母是正体，像是写成正体的变量（规范：文中代表变量的英文字母用斜体，"
+                       f"其他用正体），如：{'；'.join(f'“{h}”' for h in uniq[:8])}{'…' if len(uniq) > 8 else ''}。"
+                       "是变量的改成斜体（内容 Markdown 里写 $K$ 或 *K*；Word 里设成斜体或插入公式）；"
+                       "型号、单位、序号、类别名之类不是变量的不用改")
+
     # 空行：标题上下各空一行
     def blanks_around(pred):
         for i, (kind, el, t) in enumerate(items):

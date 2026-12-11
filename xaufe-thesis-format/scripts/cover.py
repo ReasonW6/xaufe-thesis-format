@@ -193,7 +193,8 @@ def build(doc, meta):
 
 
 def missing_fields(meta):
-    names = dict([("title", "论文题目")] + [(k, norm(lab).rstrip("：")) for k, lab in INFO_FIELDS])
+    names = dict([("title", "论文题目")] + [(k, norm(lab).rstrip("：")) for k, lab in INFO_FIELDS]
+                 + [("date", "完成日期")])
     return [names[k] for k in names if not (meta.get(k) or "").strip()]
 
 
