@@ -1,0 +1,812 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""按《西安财经大学本科毕业论文（设计）撰写规范》修正已有论文 .docx 的格式。
+
+用法：
+  python fix_thesis.py 论文.docx --outline                  只看结构识别结果，不写文件
+  python fix_thesis.py 论文.docx -o 论文_格式修正.docx        修正格式，另存为新文件并输出报告
+  python fix_thesis.py 论文.docx -o out.docx --set 57=h2 --set 80=body   纠正个别段落的识别结果
+
+原文件不会被改动。--set 的编号就是 --outline 第一列的编号；可用的 role 见 --list-roles。
+"""
+import argparse
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from docx import Document  # noqa: E402
+from docx.oxml import OxmlElement  # noqa: E402
+from docx.oxml.ns import qn  # noqa: E402
+
+import xufe_format as xf  # noqa: E402
+from xufe_format import W, norm  # noqa: E402
+
+CN_NUM = "一二三四五六七八九十"
+END_PUNCT = "。；;，,：:！？!?"
+
+CAPTION_STYLE = re.compile(r"caption|题注|图题|表题|图名|表名|图标题|表标题", re.I)
+CODE_STYLE = re.compile(r"code|代码|源码|程序清单|listing|verbatim|preformatted", re.I)
+ZH_ABS = re.compile(r"^(?:内容|中文|论文)?摘要$")
+EN_ABS = re.compile(r"^abstract$", re.I)
+# 写在段首的摘要标签：“摘要：……”“【摘要】……”“[Abstract] ……”（必须带冒号或括号，免得误伤正文）
+INLINE_ZH = re.compile(r"^\s*(?:[【\[［〔]\s*(?:内容|中文)?摘\s*要\s*[】\]］〕]\s*[:：]?|(?:内容|中文)?摘\s*要\s*[:：])\s*")
+INLINE_EN = re.compile(r"^\s*(?:[【\[［〔]\s*abstract\s*[】\]］〕]\s*[:：]?|abstract\s*[:：])\s*", re.I)
+# 关键词行：标签后面要跟冒号、括号或空格（“主题词是表达……”这种说明文字不算）
+ZH_KW = re.compile(r"^\s*(?:[【\[［〔]\s*(?:关键[词字]|主题词)\s*[】\]］〕]|(?:关键[词字]|主题词)\s*[:：\s])")
+EN_KW = re.compile(r"^\s*(?:[【\[［〔]\s*key\s*-?\s*words?\s*[】\]］〕]|key\s*-?\s*words?\s*[:：])", re.I)
+APPX = re.compile(r"^\s*附\s*录\s*([0-9A-Za-z%s]{0,3})\s*[:：、.．]?\s*(.*?)\s*$" % CN_NUM)
+EN_META = re.compile(r"^\s*(?:author|tutor|student|adviser|advisor|supervisor|name|major|specialty|college|school|"
+                     r"department|class)\s*[:：]", re.I)
+ZH_META = re.compile(r"学生|指导|导师|专业|学院|姓名|班级|学号")
+DATE_LIKE = re.compile(r"\d{4}\s*年|[〇○Ο零一二]{4}\s*年|^\d{4}[-./]\d{1,2}")
+REF_TYPE = re.compile(r"\[(?:M|C|G|N|J|D|R|S|P|A|Z|DB|CP|EB)(?:/(?:OL|MT|DK|CD))?\]")
+NOTE_RE = re.compile(r"^(?:注[:：\d]|说明[:：]|资料来源|数据来源|来源[:：])")
+
+
+def core(n):
+    """去掉括号和冒号：“【摘要】”“摘要：”→“摘要”。"""
+    return re.sub(r"[【】\[\]［］〔〕:：]", "", n)
+
+
+class StyleInfo:
+    """改样式之前先把原文档的样式信息记下来，用于判断哪些段落是标题、目录、题注。"""
+
+    def __init__(self, doc):
+        self.by_id, self.default = {}, None
+        for st in doc.styles.element.findall(W("style")):
+            if st.get(W("type")) != "paragraph":
+                continue
+            nm, based = st.find(W("name")), st.find(W("basedOn"))
+            ol = st.find(W("pPr") + "/" + W("outlineLvl"))
+            jc = st.find(W("pPr") + "/" + W("jc"))
+            sid = st.get(W("styleId"))
+            self.by_id[sid] = ((nm.get(W("val")) or "").lower() if nm is not None else "",
+                               based.get(W("val")) if based is not None else None,
+                               int(ol.get(W("val"))) if ol is not None else None,
+                               jc.get(W("val")) if jc is not None else None)
+            if st.get(W("default")) in ("1", "true"):
+                self.default = sid
+
+    def name(self, sid):
+        return self.by_id.get(sid, ("", None, None, None))[0]
+
+    def _chain(self, sid, k):
+        seen = set()
+        while sid in self.by_id and sid not in seen:
+            seen.add(sid)
+            if self.by_id[sid][k] is not None:
+                return self.by_id[sid][k]
+            sid = self.by_id[sid][1]
+        return None
+
+    def outline(self, sid):
+        return self._chain(sid, 2)
+
+    def jc(self, sid):
+        return self._chain(sid, 3)
+
+
+def _mono_ratio(p):
+    mono = total = 0
+    for r in xf.iter_runs(p):
+        n = len("".join(t.text or "" for t in r.findall(W("t"))).strip())
+        if not n:
+            continue
+        total += n
+        rf = r.find(W("rPr") + "/" + W("rFonts"))
+        if rf is not None and xf.MONO_FONTS.search(" ".join(rf.attrib.values())):
+            mono += n
+    return mono / total if total else 0
+
+
+class Feat:
+    def __init__(self, b, st):
+        self.text = b.text
+        self.n = norm(self.text)
+        self.blank = self.img = self.math = self.tocish = self.capstyle = self.center = self.code = False
+        self.brk_before = self.brk_after = False
+        self.level = None
+        self.heading_look = False
+        if b.kind != "p":
+            return
+        p = b.el
+        self.blank = xf.is_blank(p)
+        self.img, self.math = xf.has_picture(p), xf.has_math(p)
+        pPr = p.find(W("pPr"))
+        sid = st.default
+        direct_ol = jc = None
+        if pPr is not None:
+            ps = pPr.find(W("pStyle"))
+            if ps is not None:
+                sid = ps.get(W("val"))
+            ol = pPr.find(W("outlineLvl"))
+            if ol is not None:
+                direct_ol = int(ol.get(W("val")))
+            jc_el = pPr.find(W("jc"))
+            jc = jc_el.get(W("val")) if jc_el is not None else None
+            pbb = pPr.find(W("pageBreakBefore"))
+            self.brk_before = pbb is not None and pbb.get(W("val")) not in ("0", "false")
+            self.brk_after = pPr.find(W("sectPr")) is not None
+        if xf.page_breaks(p):
+            if xf._text_before_break(p):
+                self.brk_after = True
+            else:
+                self.brk_before = True
+        self.center = (jc or st.jc(sid)) == "center"
+        name = st.name(sid)
+        m = re.match(r"^(?:heading|标题)\s*([1-9])$", name)
+        ol = direct_ol if direct_ol is not None else st.outline(sid)
+        if m:
+            self.level = int(m.group(1))
+        elif ol is not None and ol <= 8:
+            self.level = ol + 1
+        self.tocish = (name.startswith("toc") or name.startswith("目录")) and "heading" not in name and "标题" not in name
+        instr = "".join(t.text or "" for t in p.iter(W("instrText")))
+        if "_Toc" in instr or "PAGEREF" in instr:
+            self.tocish = True
+        if re.search(r"(?:[\.…·]{3,}|\t)\s*(?:\d+|[ivxlIVXL]+)$", self.text.strip()):
+            self.tocish = True
+        self.capstyle = bool(CAPTION_STYLE.search(name))
+        self.code = bool(self.n) and (bool(CODE_STYLE.search(name)) or _mono_ratio(p) >= 0.6)
+        self.heading_look = self.center or _looks_heading(p)
+
+
+def _looks_heading(p):
+    pPr = p.find(W("pPr"))
+    if pPr is not None:
+        ind = pPr.find(W("ind"))
+        if ind is not None and (ind.get(W("firstLine")) == "0" or ind.get(W("firstLineChars")) == "0"):
+            return True
+    runs = [r for r in xf.iter_runs(p) if norm("".join(t.text or "" for t in r.findall(W("t"))))]
+    if not runs:
+        return False
+
+    def prop(r, tag):
+        rPr = r.find(W("rPr"))
+        return rPr.find(W(tag)) if rPr is not None else None
+
+    if all(prop(r, "b") is not None and prop(r, "b").get(W("val")) not in ("0", "false") for r in runs):
+        return True
+    sz = prop(runs[0], "sz")
+    if sz is not None and int(float(sz.get(W("val")))) >= 28:
+        return True
+    rf = prop(runs[0], "rFonts")
+    return rf is not None and bool(re.search("黑体|hei", " ".join(rf.attrib.values()), re.I))
+
+
+def extract_blocks(doc):
+    blocks = []
+    for el in doc.element.body:
+        if el.tag == W("p"):
+            blocks.append(xf.Block(el, "p"))
+        elif el.tag == W("tbl"):
+            blocks.append(xf.Block(el, "tbl", "tbl"))
+        elif el.tag == W("sdt"):
+            instr = "".join(t.text or "" for t in el.iter(W("instrText")))
+            gallery = el.find(".//" + W("docPartGallery"))
+            is_toc = bool(re.match(r"\s*TOC\b", instr)) or (
+                gallery is not None and "table of contents" in gallery.get(W("val"), "").lower())
+            blocks.append(xf.Block(el, "other", "toc" if is_toc else "other", "目录内容控件" if is_toc else ""))
+    return blocks
+
+
+def _toc_field_span(blocks, feats):
+    """目录域可能跨很多段（起始在“目录”标题里，结束在最后一条之后），整段范围都要删。"""
+    span, depth, toc_depth, start = set(), 0, None, None
+    for i, b in enumerate(blocks):
+        if b.kind != "p":
+            if toc_depth is not None:
+                span.add(i)
+            continue
+        closed_here = None
+        for el in b.el.iter(W("fldChar"), W("instrText")):
+            if el.tag == W("instrText"):
+                if toc_depth is None and depth >= 1 and re.match(r"\s*TOC\b", el.text or ""):
+                    toc_depth, start = depth, i
+            else:
+                kind = el.get(W("fldCharType"))
+                if kind == "begin":
+                    depth += 1
+                elif kind == "end":
+                    if toc_depth is not None and depth == toc_depth:
+                        toc_depth, closed_here = None, el
+                    depth = max(depth - 1, 0)
+        if toc_depth is not None or (closed_here is not None and i == start):
+            span.add(i)       # 目录域在这一段开始（或整个落在这一段里）
+        elif closed_here is not None:
+            if feats[i].n and not feats[i].tocish:
+                run = closed_here.getparent()   # 域的结束标记落在了正文段落里：只去掉标记，保留段落
+                run.getparent().remove(run)
+            else:
+                span.add(i)
+    return span
+
+
+def _pattern_level(f, scheme, h1_count):
+    n = f.n
+    if not n or len(n) > 40 or n[-1] in END_PUNCT or f.img or f.math:
+        return None
+    if scheme == "cn_chap":
+        # “第一章 / 一、/（一）”：章是一级，“一、”是二级，“（一）”是三级，再往下（1、 1）…）按规范是正文
+        if re.match(r"^第[%s\d]+章" % CN_NUM, n):
+            return 1
+        if re.match(r"^[%s]+、" % CN_NUM, n):
+            return 2
+        if re.match(r"^[（(][%s]+[)）]" % CN_NUM, n) and (f.heading_look or len(n) <= 25):
+            return 3
+        return None
+    if scheme == "cn":
+        if re.match(r"^[%s]+、" % CN_NUM, n):
+            return 1
+        if re.match(r"^[（(][%s]+[)）]" % CN_NUM, n) and (f.heading_look or len(n) <= 25):
+            return 2
+        if re.match(r"^\d{1,2}[\.．、](?!\d)", n) and f.heading_look:
+            return 3
+        return None
+    if re.match(r"^第[%s\d]+章" % CN_NUM, n):
+        return 1
+    if re.match(r"^\d{1,2}[\.．]\d{1,2}[\.．]\d{1,2}(?![\.．\d])", n):
+        return 3
+    m = re.match(r"^(\d{1,2})[\.．]\d{1,2}(?![\.．\d%％])", n)
+    if m and (h1_count == 0 or int(m.group(1)) == h1_count):
+        return 2
+    m = re.match(r"^(\d{1,2})([、\.．]?)(?=[一-鿿A-Za-z])(?![年月日个种类项%％])", n)
+    if m and int(m.group(1)) == h1_count + 1 and len(n) <= 30 and (not m.group(2) or f.heading_look):
+        return 1
+    return None
+
+
+_ASCII_LINE = re.compile(r"^[\x20-\x7e‐-‟ ]+$")
+
+
+def detect(doc, blocks, forced=None):
+    """给每个 block 判定 role。forced: {下标: role}，人工指定的优先。"""
+    forced = forced or {}
+    st = StyleInfo(doc)
+    feats = [Feat(b, st) for b in blocks]
+    toc_span = _toc_field_span(blocks, feats)
+
+    short = [f for f in feats if f.n and len(f.n) <= 40 and f.n[-1] not in END_PUNCT]
+    cn = sum(1 for f in short if re.match(r"^[%s]+、" % CN_NUM, f.n))
+    arabic = sum(1 for f in short if re.match(r"^\d{1,2}[\.．]\d{1,2}(?!\d)", f.n))
+    chap = sum(1 for f in short if re.match(r"^第[%s\d]+章" % CN_NUM, f.n))
+    if arabic == 0 and chap >= 1 and cn >= 1:
+        scheme = "cn_chap"
+    elif cn >= 2 and arabic == 0:
+        scheme = "cn"
+    else:
+        scheme = "arabic"
+    has_front = any(("独创性" in f.n and "声明" in f.n and len(f.n) <= 40) or core(f.n) in ("摘要", "目录")
+                    or core(f.n).lower() == "abstract"
+                    or re.match(r"^[【\[［]?(?:内容)?摘要[】\]］]?[:：]|^[【\[［]?abstract[】\]］]?[:：]", f.n, re.I)
+                    for f in feats)   # “摘要：正文……”写在同一段也算有摘要（封面题目/信息行才认得出）
+
+    def prev_content(i):
+        j = i - 1
+        while j >= 0 and blocks[j].role == "blank":
+            j -= 1
+        return j if j >= 0 else None
+
+    def next_content(i):
+        j = i + 1
+        while j < len(blocks) and (blocks[j].kind == "p" and feats[j].blank):
+            j += 1
+        return j if j < len(blocks) else None
+
+    def crosses_break(j, i):
+        """j 与 i 之间（j 之后、i 之前）是否换过页。"""
+        if feats[j].brk_after or feats[i].brk_before:
+            return True
+        return any(feats[k].brk_before or feats[k].brk_after for k in range(j + 1, i))
+
+    def title_above(i, english):
+        """摘要/Abstract 标题上方的论文题目（英文题目可能折成多行，中间还可能夹着 Author、Tutor 行）。"""
+        j, found = prev_content(i), []
+        while j is not None and len(found) < (3 if english else 1):
+            b2, f2 = blocks[j], feats[j]
+            if b2.kind != "p" or b2.role not in ("cover", "cover_info", "body", "decl_body", "other") \
+                    or crosses_break(j, i):
+                break
+            if english and EN_META.match(f2.text) or not english and ZH_META.match(f2.n) \
+                    and re.search(r"[:：]", f2.n) and len(f2.n) <= 40:
+                # 同一页上、题目和“摘要”之间的“学生：×× 指导教师：××”行
+                b2.role, b2.why = "other", "⚠META"
+                j = prev_content(j)
+                continue
+            ok = bool(f2.n) and f2.n[-1] not in "。；;，,：:" and not DATE_LIKE.search(f2.n)
+            if english:
+                ok = ok and len(f2.n) <= 250 and bool(_ASCII_LINE.match(f2.text.strip())) and not EN_KW.match(f2.n)
+            else:
+                ok = ok and len(f2.n) <= 60 and not re.search(r"[:：]|日期|签名", f2.n)
+            if not ok:
+                break
+            found.append(j)
+            j = prev_content(j)
+        if english:
+            for j in found:
+                blocks[j].role, blocks[j].why = "en_title", "“Abstract”上方的英文段落"
+            return
+        if found:
+            j = found[0]
+            if feats[j].n.startswith("—"):
+                blocks[j].role, blocks[j].why = "zh_subtitle", "“摘要”前以破折号开头"
+                pk = prev_content(j)
+                if pk is not None and blocks[pk].kind == "p" and len(feats[pk].n) <= 60 and not crosses_break(pk, j):
+                    blocks[pk].role, blocks[pk].why = "zh_title", "副标题上一行"
+            else:
+                blocks[j].role, blocks[j].why = "zh_title", "“摘要”上方的短段落"
+
+    zt = xf.ZoneTracker()
+    zone, h1_count = "cover", 0
+    titled = set()   # 已经找到题目的摘要标题下标
+
+    def last_heading(kind):
+        """往回找到本摘要的标题（中间只允许题目、元信息行）。"""
+        j = prev_content(i_cur)
+        while j is not None and blocks[j].role in ("zh_title", "en_title", "other"):
+            j = prev_content(j)
+        if j is not None and blocks[j].role == kind:
+            return j
+        return None
+
+    def classify(i, b, f):
+        nonlocal h1_count
+        n = f.n
+        c = core(n)
+        pj, nj = prev_content(i), next_content(i)
+
+        if zone == "toc" and f.tocish:
+            return "toc", "目录条目"
+        if f.code:
+            return "other", "代码段落（保持原样）"
+        # —— 各部分的标志性标题 ——
+        if zone in ("cover", "decl") and "独创性" in n and "声明" in n and len(n) <= 40:
+            if pj is not None and feats[pj].n == "西安财经大学":
+                blocks[pj].role, blocks[pj].why = "decl_title", "声明标题首行"
+            return "decl_title", "含“独创性…声明”"
+        # 别的学校的声明页（“声明”“原创性声明”等）可能放在参考文献后面，认出来以便挪到封面之后
+        if re.fullmatch(r"[一-鿿]{0,12}(?:声明|承诺书?)", c) and (f.center or f.heading_look or f.level) \
+                and nj is not None and "本人" in feats[nj].n and zone != "decl":
+            return "decl_title", "声明页标题"
+        heading_like = h1_count == 0 or f.level or f.heading_look
+        if ZH_ABS.match(c) and len(n) <= 8 and heading_like:
+            title_above(i, english=False)
+            return "zh_abs_heading", "“摘要”"
+        if INLINE_ZH.match(f.text) and len(n) > 8:
+            if zone == "zh_abs" and last_heading("zh_abs_heading") is not None:
+                return "body", "STRIP_ZH"
+            if h1_count == 0:
+                title_above(i, english=False)
+                return "zh_abs_heading", "SPLIT_ZH"
+        if EN_ABS.match(c) and heading_like:
+            title_above(i, english=True)
+            return "en_abs_heading", "“Abstract”"
+        if INLINE_EN.match(f.text) and len(n) > 10:
+            if zone == "en_abs" and last_heading("en_abs_heading") is not None:
+                return "body", "STRIP_EN"
+            if h1_count == 0 or zone in ("zh_abs", "refs", "ack", "appendix"):
+                title_above(i, english=True)
+                return "en_abs_heading", "SPLIT_EN"
+        if c in ("目录", "目次") and (zone in _PRE_BODY_ZONES or h1_count == 0):
+            return "toc_heading", "“目录”"
+        if c == "参考文献":
+            return "ref_heading", "“参考文献”"
+        m = APPX.match(f.text)
+        if m and (zone not in ("cover", "decl", "toc") or zone == "decl" and h1_count):
+            label, rest = m.group(1), m.group(2)
+            if not rest and len(n) <= 8:
+                return "appendix_heading", "“附录”"
+            if rest and len(norm(rest)) <= 30 and rest[-1] not in END_PUNCT and (label or f.level or f.heading_look):
+                return "appendix_heading", "SPLIT_APPX"
+        if c in ("致谢", "谢辞", "致谢词", "鸣谢", "后记") and (zone not in ("cover", "decl", "toc") or zone == "decl" and h1_count):
+            return "ack_heading", "“致谢”"
+
+        # —— 前置部分 ——
+        if zone == "cover" and has_front:
+            if re.match(r"^(?:论文)?题目[:：]", n):
+                return "cover_title", "封面题目行"
+            if re.match(r"^(?:学生姓名|姓名|学号|专业|班级|专业班级|指导教师|指导老师|学院|院系)[:：]", n):
+                return "cover_info", "封面信息行"
+            return "cover", ""
+        if zone == "decl":
+            if len(n) <= 30 and re.search(r"签名|专业[:：]|学号[:：]|年.{0,6}月.{0,6}日|日期", n):
+                return "decl_sign", "签名/日期行"
+            return "decl_body", ""
+        if zone == "zh_abs":
+            if ZH_KW.match(f.text):
+                return "zh_keywords", "以“关键词”开头"
+            if EN_KW.match(f.text):
+                return "en_keywords", "以“Key words”开头"
+            h = last_heading("zh_abs_heading")
+            # 题目一般比专业名长（“软件工程”这类短行是专业，不是题目）
+            if h is not None and short_line(f, 60) and len(n) > 8 and not ZH_META.search(n):
+                if h not in titled and not any(x.role == "zh_title" for x in blocks[max(0, h - 4):h]):
+                    titled.add(h)
+                    return "zh_title", "MOVE_UP"
+            if h is not None and short_line(f, 40) and (ZH_META.search(n) or len(n) <= 12):
+                return "other", "⚠META"
+        if zone == "en_abs":
+            if EN_KW.match(f.text):
+                return "en_keywords", "以“Key words”开头"
+            if EN_META.match(f.text):
+                return "other", "⚠META"
+            h = last_heading("en_abs_heading")
+            if h is not None and short_line(f, 250) and _ASCII_LINE.match(f.text.strip()):
+                if h not in titled and len(f.text.split()) >= 4 \
+                        and not any(x.role == "en_title" for x in blocks[max(0, h - 6):h]):
+                    titled.add(h)
+                    return "en_title", "MOVE_UP"
+                if len(n) <= 60:
+                    return "other", "⚠META"
+        if zone == "refs":
+            # 文献列表里夹着的说明文字（括号括起来的提示，或别的条目都有序号、它没有序号也没有 [J][M] 等类型标志）
+            if not xf.REF_NUM.match(f.text) and not REF_TYPE.search(f.text) and (
+                    re.match(r"^[（(｛{【]", n) or any(x.role == "ref_item" and xf.REF_NUM.match(x.text)
+                                                     for x in blocks[:i])):
+                return "other", "⚠REFNOTE"
+            return "ref_item", ""
+
+        # —— 正文、附录、致谢 ——
+        if f.math and (b.el.find(".//" + qn("m:oMathPara")) is not None
+                       or re.fullmatch(r"[（(]?[\d\.\-—]*[)）]?", n)):
+            return "equation", "独立公式"
+        if not f.img and xf.EQ_NUM.match(f.text.strip()):
+            return "equation", "行末带编号的公式"
+        if f.img and len(n) <= 6 and not (f.level and n):
+            return "figure", "图片"
+        if pj is not None and blocks[pj].role == "figure" and re.match(r"^[(（][a-zA-Z\d][)）]", n) and len(n) <= 40:
+            return "fig_caption", "子图题"
+        m = xf.CAPTION_RE.match(f.text)
+        if m and (len(n) > len(norm(m.group(0))) or m.group(1)):   # “续表3”可以没有题名
+            short_cap = len(n) <= 60 and n[-1] not in "。；;"
+            if m.group(2) == "图":
+                k = pj   # 往回越过子图题、图注，找到图
+                while k is not None and (blocks[k].why == "子图题" or blocks[k].role == "tbl_note"):
+                    k = prev_content(k)
+                if k is not None and blocks[k].role == "figure" and len(n) <= 200:
+                    return "fig_caption", "紧跟图片"
+                if pj is not None and blocks[pj].kind == "tbl" and short_cap:
+                    return "fig_caption", "紧跟（代码）表格"
+                if short_cap and nj is not None and feats[nj].img and len(feats[nj].n) <= 6:
+                    return "fig_caption", "⚠ 图题在图上方（规范要求在图下方）"
+                if short_cap and (f.capstyle or f.center):
+                    return "fig_caption", "题注样式/居中"
+            elif short_cap:
+                nk = nj
+                if nk is not None and blocks[nk].kind == "p" and len(feats[nk].n) <= 20:
+                    nk = next_content(nk)
+                if nk is not None and blocks[nk].kind == "tbl":
+                    return "tbl_caption", "下方是表格"
+                if pj is not None and blocks[pj].kind == "tbl":
+                    return "tbl_caption", "⚠ 表题在表下方（规范要求在表上方）"
+                if f.capstyle or f.center:
+                    return "tbl_caption", "题注样式/居中"
+        if pj is not None and blocks[pj].role == "tbl_caption" and nj is not None and blocks[nj].kind == "tbl" \
+                and len(n) <= 20:
+            return "tbl_unit", "表题与表格之间的短行"
+        if pj is not None and (blocks[pj].kind == "tbl" or blocks[pj].role in ("tbl_note", "figure", "fig_caption")) \
+                and NOTE_RE.match(n):
+            return "tbl_note", "图表下方的注/来源"
+        if zone == "appendix":
+            if pj is not None and blocks[pj].role == "appendix_heading" and short_line(f, 30):
+                return "appendix_title", "“附录”下一行的短标题"
+            if short_line(f, 40) and (f.level or (f.heading_look and re.match(r"^[A-Z\d一二三四五六七八九十]+[\.．、]", n))):
+                return "app_sub", "附录内的小标题"
+            return "body", ""
+        if zone == "ack":
+            return "body", ""
+        lv, why = f.level, "标题样式/大纲级别"
+        if lv is None or lv > 3:
+            lv, why = (None, "") if lv else (_pattern_level(f, scheme, h1_count), "编号形式像标题")
+        if lv and (zone != "cover" or lv == 1):
+            if lv == 1:
+                h1_count += 1
+            return "h%d" % lv, why
+        return ("cover", "") if zone == "cover" else ("body", "")
+
+    def short_line(f, limit):
+        return bool(f.n) and len(f.n) <= limit and f.n[-1] not in END_PUNCT and (f.center or f.level is not None) \
+            and not DATE_LIKE.search(f.n)
+
+    i_cur = 0
+    for i, b in enumerate(blocks):
+        i_cur = i
+        f = feats[i]
+        if i in forced:
+            role, why = forced[i], "人工指定"
+            if role == "h1":
+                h1_count += 1
+        elif b.role == "toc" or i in toc_span:
+            role, why = "toc", b.why or "目录域"
+        elif b.kind == "tbl":
+            role, why = "tbl", ""
+        elif b.kind == "other":
+            role, why = "other", ""
+        elif f.blank:
+            role, why = "blank", ""
+        elif not f.n and not f.img and not f.math:
+            role, why = "other", "无文字（含域、文本框或对象）"
+        else:
+            role, why = classify(i, b, f)
+        b.role, b.why = role, why
+        zone = zt.feed(role)
+    xf.compute_zones(blocks)
+    return blocks
+
+
+_PRE_BODY_ZONES = ("cover", "decl", "zh_abs", "en_abs", "toc")
+_COLLAPSE = {"body", "ref_item", "toc", "cover", "decl_body", "other"}
+_WHY_TEXT = {"STRIP_ZH": "去掉段首“摘要”标签", "STRIP_EN": "去掉段首“Abstract”标签",
+             "SPLIT_ZH": "段首“摘要”标签拆成单独的标题", "SPLIT_EN": "段首“Abstract”标签拆成单独的标题",
+             "SPLIT_APPX": "“附录X 标题”拆成两行", "MOVE_UP": "题目移到摘要标题上方",
+             "⚠META": "⚠ 规范中没有这一行，原样保留",
+             "⚠REFNOTE": "⚠ 不像参考文献条目（无序号、无文献类型标志），原样保留"}
+
+
+_HEADINGISH = re.compile(r"^(?:第[%s\d]+[章节]|[%s]+、|[（(][%s]+[)）]|\d{1,2}(?:[\.．]\d{1,2}){0,2}[\.．、]?)\s*\S"
+                        % (CN_NUM, CN_NUM, CN_NUM))
+
+
+def _headingish(b):
+    """被判成正文/封面、但长得像标题（短、无句末标点、带章节编号）的段落：outline 里单独列出并提示。"""
+    if b.kind != "p" or b.role not in ("body", "cover"):
+        return False
+    n = norm(b.text)
+    return 0 < len(n) <= 30 and n[-1] not in END_PUNCT and bool(_HEADINGISH.match(n)) and not DATE_LIKE.search(n)
+
+
+def outline(blocks):
+    """打印识别结果：标题、图表题等逐条列出，连续的正文段落折叠成一行（长得像标题的行不折叠）。"""
+    lines = ["编号    分区      角色              内容（依据）"]
+    i = 0
+    while i < len(blocks):
+        b = blocks[i]
+        if b.role == "blank":
+            i += 1
+            continue
+        j = i
+        suspicious = b.zone == "body" and _headingish(b)
+        if b.role in _COLLAPSE and not b.why.startswith(("STRIP", "⚠")) and not suspicious:
+            while j + 1 < len(blocks) and blocks[j + 1].role in (b.role, "blank") and blocks[j + 1].zone == b.zone \
+                    and not blocks[j + 1].why.startswith(("STRIP", "⚠")) \
+                    and not (blocks[j + 1].zone == "body" and _headingish(blocks[j + 1])):
+                j += 1
+            while blocks[j].role == "blank":
+                j -= 1
+        cnt = sum(1 for x in blocks[i:j + 1] if x.role == b.role)
+        idx = f"{i}" if j == i else f"{i}-{j}"
+        text = norm(b.text)[:34] if b.kind != "tbl" else "[表格] " + norm(b.text)[:24]
+        extra = f" ×{cnt}" if cnt > 1 else ""
+        why = _WHY_TEXT.get(b.why, b.why)
+        if suspicious and not why:
+            why = "⚠ 像标题（短、带编号）却判成了正文：是标题就用 --set 改成 h1/h2/h3"
+        why = f"  ← {why}" if why else ""
+        lines.append(f"{idx:<8}{b.zone:<10}{b.role + extra:<18}{text}{why}")
+        i = j + 1
+    return "\n".join(lines)
+
+
+# ───────────────────────── 结构调整（识别之后、套格式之前） ─────────────────────────
+
+def _new_para_before(blocks, idx, text, role, zone):
+    p = OxmlElement("w:p")
+    p.append(xf.make_run(text))
+    blocks[idx].el.addprevious(p)
+    nb = xf.Block(p, "p", role)
+    nb.zone = zone
+    blocks.insert(idx, nb)
+    return nb
+
+
+def restructure(doc, blocks, rep):
+    # 1) 段首的“摘要：”“【Abstract】”标签：有单独标题的去掉标签，没有的拆出标题
+    for b in list(blocks):
+        if b.why in ("STRIP_ZH", "STRIP_EN", "SPLIT_ZH", "SPLIT_EN"):
+            rx = INLINE_ZH if b.why.endswith("ZH") else INLINE_EN
+            m = rx.match(xf.para_text(b.el))
+            if m:
+                xf.strip_leading(b.el, m.end())
+            if b.why.startswith("SPLIT"):
+                zh = b.why.endswith("ZH")
+                _new_para_before(blocks, blocks.index(b), "摘要" if zh else "Abstract",
+                                 "zh_abs_heading" if zh else "en_abs_heading", b.zone)
+                rep.count("段首的“摘要：/Abstract:”标签拆成单独的标题行")
+            else:
+                rep.count("去掉摘要正文段首重复的“摘要/Abstract”标签")
+            b.role, b.why = "body", ""
+        elif b.why == "SPLIT_APPX":
+            m = APPX.match(xf.para_text(b.el))
+            head = "附录" + m.group(1)
+            xf.strip_leading(b.el, m.start(2))
+            _new_para_before(blocks, blocks.index(b), head, "appendix_heading", b.zone)
+            b.role, b.why = "appendix_title", "从“附录”行拆出的标题"
+            rep.count("“附录X 标题”拆成“附录X”和下一行的附录标题")
+    # 2) 写在“摘要/Abstract”下方的题目移到上方
+    for b in [x for x in blocks if x.why == "MOVE_UP"]:
+        i = blocks.index(b)
+        kind = "zh_abs_heading" if b.role == "zh_title" else "en_abs_heading"
+        h = next((k for k in range(i - 1, -1, -1) if blocks[k].role == kind), None)
+        if h is None:
+            continue
+        blocks[h].el.addprevious(b.el)
+        blocks.insert(h, blocks.pop(i))
+        b.why = "从摘要标题下方移上来"
+        rep.count("论文题目移到“摘要/Abstract”标题上方")
+    # 3) 中文摘要页没有题目：从封面取
+    xf.compute_zones(blocks)
+    for i, b in enumerate(blocks):
+        if b.role != "zh_abs_heading":
+            continue
+        if any(x.role in ("zh_title", "zh_subtitle") and x.zone == "zh_abs" for x in blocks[max(0, i - 5):i]):
+            continue
+        cov = next((x for x in blocks if x.role == "cover_title"), None)
+        t = re.sub(r"^\s*(?:论文)?题\s*目\s*[:：]\s*", "", xf.para_text(cov.el)).strip() if cov else ""
+        if len(norm(t)) >= 4:
+            sub = next((xf.SUBTITLE.sub("——", x.text, 1) for x in blocks
+                        if x.zone == "cover" and x.role == "cover" and xf.SUBTITLE.match(x.text)), None)
+            if sub:
+                _new_para_before(blocks, i, sub, "zh_subtitle", "zh_abs")
+            _new_para_before(blocks, i, t, "zh_title", "zh_abs")
+            rep.count("中文摘要页补上论文题目（取自封面）")
+        else:
+            rep.warn("中文摘要页上方缺少论文题目（规范：三号黑体加粗居中），请补上")
+        break
+    for i, b in enumerate(blocks):
+        if b.role == "en_abs_heading" and not any(x.role == "en_title" for x in blocks[max(0, i - 6):i]):
+            rep.warn("英文摘要页上方缺少英文题目（规范：三号 Times New Roman 加粗居中），请补上")
+            break
+    metas = [norm(b.text)[:16] for b in blocks if b.why == "⚠META"]
+    if metas:
+        rep.warn(f"摘要页上有规范里没有的行（如“{metas[0]}”，共 {len(metas)} 行，可能是作者/导师/专业信息），"
+                 "已原样保留，西财格式不需要的话请删除")
+    notes = [norm(b.text)[:16] for b in blocks if b.why == "⚠REFNOTE"]
+    if notes:
+        rep.warn(f"参考文献列表里有 {len(notes)} 段不像文献条目（如“{notes[0]}”），没有编号、保持原样；"
+                 "如果其实是文献，请补上序号或用 --set 编号=ref_item 指定")
+    return reorder_parts(doc, blocks, rep)
+
+
+_RANK = {"cover": 0, "decl": 1, "zh_abs": 2, "en_abs": 3, "toc": 4, "body": 5, "refs": 6, "appendix": 7, "ack": 8}
+_ZNAME = {"cover": "封面", "decl": "声明", "zh_abs": "中文摘要", "en_abs": "英文摘要", "toc": "目录", "body": "正文",
+          "refs": "参考文献", "appendix": "附录", "ack": "致谢"}
+
+
+def reorder_parts(doc, blocks, rep):
+    """按装订顺序排列各部分：封面、声明、中文摘要、英文摘要、目录、正文、参考文献、附录、致谢。"""
+    xf.compute_zones(blocks)
+    runs = []
+    for b in blocks:
+        if runs and runs[-1][0] == b.zone:
+            runs[-1][1].append(b)
+        else:
+            runs.append((b.zone, [b]))
+    zones = [z for z, _ in runs]
+    order = sorted(range(len(runs)), key=lambda k: (_RANK[runs[k][0]], k))
+    if order == list(range(len(runs))):
+        return blocks
+    if len(set(zones)) != len(zones):   # 某个部分被拆成了几段：多半是识别有误，不敢乱动
+        rep.warn("各部分的先后顺序不符合装订顺序（封面→声明→中文摘要→英文摘要→目录→正文→参考文献→附录→致谢），"
+                 "且结构较乱，未自动调整，请人工检查")
+        return blocks
+    anchor = doc.element.body.find(W("sectPr"))
+    new = []
+    for k in order:
+        for b in runs[k][1]:
+            if anchor is not None:
+                anchor.addprevious(b.el)
+            else:
+                doc.element.body.append(b.el)
+            new.append(b)
+    before = " → ".join(_ZNAME[z] for z in zones if z != "cover")
+    after = " → ".join(_ZNAME[runs[k][0]] for k in order if runs[k][0] != "cover")
+    rep.count(f"按装订顺序调整了各部分的位置（原：{before}；现：{after}）")
+    return new
+
+
+def add_declaration(blocks, rep):
+    """原稿没有独创性声明页时，按学校模板补在封面之后（签名、日期留给本人）。"""
+    if any(b.role == "decl_title" for b in blocks):
+        return blocks
+    xf.compute_zones(blocks)
+    info = " ".join(b.text for b in blocks if b.role == "cover_info")
+    got = [re.search(k + r"[\s　]*[:：][\s　]*(\S+)", info) for k in (r"专[\s　]*业", r"学[\s　]*号")]
+    lines = [("decl_title", "西安财经大学"), ("decl_title", "本科毕业论文（设计）独创性及知识产权声明")]
+    lines += [("decl_body", t) for t in xf.DECLARATION] + [("blank", "")] * 4
+    lines += [("decl_sign", t) for t in xf.decl_sign_lines(*[m.group(1) if m else "" for m in got])]
+    k = next((i for i, b in enumerate(blocks) if b.zone != "cover"), len(blocks))
+    anchor = blocks[k].el if k < len(blocks) else blocks[-1].el.getparent().find(W("sectPr"))
+    new = []
+    for role, t in lines:
+        p = xf.new_para(xf.make_run(t)) if t else xf.new_para()
+        anchor.addprevious(p)
+        if role == "decl_sign":
+            xf.decl_sign_layout(p)
+        new.append(xf.Block(p, "p", role))
+    rep.warn("原稿没有独创性及知识产权声明页，已按学校模板补在封面之后：需本人亲笔签名、填写日期")
+    return blocks[:k] + new + blocks[k:]
+
+
+def relocate_captions(blocks, rep):
+    """图题挪到图下方、表题挪到表上方（识别阶段用 ⚠ 标出了位置不对的题注）。"""
+    for b in [x for x in blocks if x.why.startswith("⚠ 图题") or x.why.startswith("⚠ 表题")]:
+        i = blocks.index(b)
+        if b.role == "fig_caption":
+            j = next((k for k in range(i + 1, len(blocks)) if blocks[k].role != "blank"), None)
+            if j is None or blocks[j].role != "figure":
+                continue
+            blocks[j].el.addnext(b.el)
+            blocks.insert(j, blocks.pop(i))
+            rep.count("图题移到图的下方")
+        elif b.role == "tbl_caption":
+            j = next((k for k in range(i - 1, -1, -1) if blocks[k].role != "blank"), None)
+            if j is None or blocks[j].kind != "tbl":
+                continue
+            blocks[j].el.addprevious(b.el)
+            blocks.insert(j, blocks.pop(i))
+            rep.count("表题移到表的上方")
+
+
+def main():
+    for s in (sys.stdout, sys.stderr):
+        if hasattr(s, "reconfigure"):
+            s.reconfigure(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("input", nargs="?", help="待修正的论文 .docx")
+    ap.add_argument("-o", "--output", help="输出文件（不能与输入相同）")
+    ap.add_argument("--outline", action="store_true", help="只打印结构识别结果")
+    ap.add_argument("--set", action="append", default=[], metavar="编号=role", help="指定某段的角色，可重复")
+    ap.add_argument("--roles", help="JSON 文件 {\"编号\": \"role\"}，批量指定角色")
+    ap.add_argument("--report", help="报告输出路径（默认 输出文件名_格式报告.md）")
+    ap.add_argument("--keep-heading-numbers", action="store_true", help="不重排标题编号")
+    ap.add_argument("--list-roles", action="store_true", help="列出可用的 role")
+    a = ap.parse_args()
+
+    if a.list_roles:
+        print(xf.ROLES_HELP)
+        return 0
+    if not a.input:
+        ap.error("缺少输入文件")
+    if not a.input.lower().endswith(".docx"):
+        sys.exit("只支持 .docx。旧版 .doc / .wps 请先转换：python word_tools.py to-docx 文件.doc")
+
+    forced = {}
+    if a.roles:
+        with open(a.roles, encoding="utf-8") as fh:
+            forced.update({int(k): v for k, v in json.load(fh).items()})
+    for item in a.set:
+        k, _, v = item.partition("=")
+        forced[int(k)] = v.strip()
+    bad = [v for v in forced.values() if v not in xf.ROLES]
+    if bad:
+        sys.exit(f"未知的 role: {bad}（用 --list-roles 查看）")
+
+    doc = Document(a.input)
+    blocks = detect(doc, extract_blocks(doc), forced)
+    if a.outline or not a.output:
+        print(outline(blocks))
+        if not a.output:
+            print("\n（仅查看识别结果。确认无误后加 -o 输出文件 进行修正；识别有误的段落用 --set 编号=role 纠正）")
+            return 0
+    if os.path.abspath(a.output) == os.path.abspath(a.input):
+        sys.exit("输出文件不能与输入相同，原文件需要保留")
+
+    rep = xf.Report()
+    blocks = add_declaration(restructure(doc, blocks, rep), rep)
+    relocate_captions(blocks, rep)
+    xf.format_document(doc, blocks, rep, renumber=not a.keep_heading_numbers)
+    os.makedirs(os.path.dirname(os.path.abspath(a.output)), exist_ok=True)
+    doc.save(a.output)
+    report_path = a.report or os.path.splitext(a.output)[0] + "_格式报告.md"
+    with open(report_path, "w", encoding="utf-8") as fh:
+        fh.write(rep.to_markdown("论文格式修正报告"))
+    print(rep.to_markdown("论文格式修正报告"))
+    print(f"已输出：{a.output}\n报告：{report_path}")
+    print("下一步：python word_tools.py refresh <输出文件> --pad-odd --pdf <x.pdf> --preview <目录>  （更新目录页码并生成预览）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,712 @@
+# -*- coding: utf-8 -*-
+"""西财本科毕业论文格式自检：按《撰写规范》逐条核对一份 .docx 的实际格式。
+
+用法：python check_format.py 论文.docx [--pdf 论文.pdf] [--orig 原稿.docx]
+
+- 沿样式继承链（docDefaults → 样式 → 直接格式，含主题字体）算出每段的实际字体、字号、行距、缩进、对齐，
+  对照规范检查各部分标题、正文、图表题、三线表、参考文献、页边距、页码、页眉、脚注编号、装订顺序。
+- 给 --pdf（word_tools.py refresh 导出的）时，再检查每个部分是否另起一页、有没有“错误！未找到引用源”之类的域错误。
+- 给 --orig（修正前的原稿）时，检查原稿里的段落文字在成品里是否都还在。
+
+它不复用 xufe_format.py 的任何代码，用来给格式引擎的输出做第二道独立核对；
+对没修正过的原稿也能用，但分区靠“摘要”“目录”“参考文献”这类标准标题来认，原稿写法不规范时结果只能作参考。
+退出码：没有问题为 0，有问题为 1。
+"""
+import argparse
+import re
+import sys
+import zipfile
+from collections import Counter
+
+from lxml import etree
+
+NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+      "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+      "m": "http://schemas.openxmlformats.org/officeDocument/2006/math",
+      "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
+W = "{%s}" % NS["w"]
+
+
+def q(tag):
+    p, t = tag.split(":")
+    return "{%s}%s" % (NS[p], t)
+
+
+def norm(s):
+    return re.sub(r"[\s　 ]+", "", s or "")
+
+
+class Doc:
+    def __init__(self, path):
+        z = zipfile.ZipFile(path)
+        self.z = z
+        self.doc = etree.fromstring(z.read("word/document.xml"))
+        self.styles = etree.fromstring(z.read("word/styles.xml"))
+        self.body = self.doc.find(W + "body")
+        self.sty = {s.get(W + "styleId"): s for s in self.styles.findall(W + "style")}
+        self.default_p = next((sid for sid, s in self.sty.items()
+                               if s.get(W + "type") == "paragraph" and s.get(W + "default") in ("1", "true")), None)
+        dd = self.styles.find(W + "docDefaults")
+        self.dd_p = dd.find(W + "pPrDefault/" + W + "pPr") if dd is not None else None
+        self.dd_r = dd.find(W + "rPrDefault/" + W + "rPr") if dd is not None else None
+        self.theme = {}
+        try:
+            th = etree.fromstring(z.read("word/theme/theme1.xml"))
+            for kind in ("minor", "major"):
+                f = th.find(".//" + q("a:%sFont" % kind))
+                lat = f.find(q("a:latin")).get("typeface")
+                ea = f.find(q("a:ea")).get("typeface") or next(
+                    (x.get("typeface") for x in f.findall(q("a:font")) if x.get("script") == "Hans"), "")
+                self.theme[kind + "HAnsi"] = lat
+                self.theme[kind + "Ascii"] = lat
+                self.theme[kind + "EastAsia"] = ea
+                self.theme[kind + "Bidi"] = lat
+        except KeyError:
+            pass
+
+    def chain(self, sid):
+        out, seen = [], set()
+        while sid in self.sty and sid not in seen:
+            seen.add(sid)
+            out.append(self.sty[sid])
+            b = self.sty[sid].find(W + "basedOn")
+            sid = b.get(W + "val") if b is not None else None
+        return out[::-1]
+
+    def pstyle(self, p):
+        ps = p.find(W + "pPr/" + W + "pStyle")
+        return ps.get(W + "val") if ps is not None else self.default_p
+
+    def style_name(self, sid):
+        s = self.sty.get(sid)
+        n = s.find(W + "name") if s is not None else None
+        return (n.get(W + "val") if n is not None else sid or "").lower()
+
+    def ppr(self, p):
+        """合并 spacing / ind / jc / outlineLvl。"""
+        levels = [self.dd_p] + [s.find(W + "pPr") for s in self.chain(self.pstyle(p))] + [p.find(W + "pPr")]
+        out = {"spacing": {}, "ind": {}, "jc": None, "outline": None}
+        for lv in levels:
+            if lv is None:
+                continue
+            sp = lv.find(W + "spacing")
+            if sp is not None:
+                out["spacing"].update({k.split("}")[1]: v for k, v in sp.attrib.items()})
+            ind = lv.find(W + "ind")
+            if ind is not None:
+                d = {k.split("}")[1]: v for k, v in ind.attrib.items()}
+                if "firstLine" in d and "firstLineChars" not in d:
+                    out["ind"].pop("firstLineChars", None)
+                if "hanging" in d:
+                    out["ind"].pop("firstLine", None)
+                    out["ind"].pop("firstLineChars", None)
+                out["ind"].update(d)
+            jc = lv.find(W + "jc")
+            if jc is not None:
+                out["jc"] = jc.get(W + "val")
+            ol = lv.find(W + "outlineLvl")
+            if ol is not None:
+                out["outline"] = int(ol.get(W + "val"))
+        return out
+
+    def rpr(self, p, r):
+        levels = [self.dd_r] + [s.find(W + "rPr") for s in self.chain(self.pstyle(p))]
+        rs = r.find(W + "rPr/" + W + "rStyle") if r is not None else None
+        if rs is not None:
+            levels += [s.find(W + "rPr") for s in self.chain(rs.get(W + "val"))]
+        if r is not None:
+            levels.append(r.find(W + "rPr"))
+        fonts, out = {}, {"sz": None, "b": False, "vert": None}
+        for lv in levels:
+            if lv is None:
+                continue
+            rf = lv.find(W + "rFonts")
+            if rf is not None:
+                for a in ("ascii", "hAnsi", "eastAsia", "cs"):
+                    th = {"ascii": "asciiTheme", "hAnsi": "hAnsiTheme", "eastAsia": "eastAsiaTheme", "cs": "cstheme"}[a]
+                    if rf.get(W + a) is not None:
+                        fonts[a] = rf.get(W + a)
+                    elif rf.get(W + th) is not None:
+                        fonts[a] = self.theme.get(rf.get(W + th), "?theme")
+            sz = lv.find(W + "sz")
+            if sz is not None:
+                out["sz"] = int(sz.get(W + "val")) / 2
+            b = lv.find(W + "b")
+            if b is not None:
+                out["b"] = b.get(W + "val") not in ("0", "false")
+            va = lv.find(W + "vertAlign")
+            if va is not None:
+                out["vert"] = va.get(W + "val")
+        out["east"], out["latin"] = fonts.get("eastAsia"), fonts.get("ascii")
+        return out
+
+
+def runs_of(p):
+    for el in p.iter(W + "r"):
+        anc = el.getparent()
+        inside_box = False
+        while anc is not None and anc is not p:
+            if etree.QName(anc).localname in ("txbxContent", "del"):
+                inside_box = True
+                break
+            anc = anc.getparent()
+        if not inside_box:
+            yield el
+
+
+def text_of(p):
+    return "".join((t.text or "") if t.tag == W + "t" else " "
+                   for r in runs_of(p) for t in r if t.tag in (W + "t", W + "tab"))
+
+
+CJK = re.compile(r"[一-鿿]")
+LAT = re.compile(r"[A-Za-z0-9]")
+
+
+class Checker:
+    def __init__(self, d):
+        self.d = d
+        self.issues = []
+        self.notes = []    # 不算错、但必须转告用户的事项
+        self.counts = Counter()
+
+    def bad(self, where, msg):
+        self.issues.append(f"{where}: {msg}")
+
+    def check_font(self, p, where, east, latin, size, bold=None, allow_bold_runs=False):
+        for r in runs_of(p):
+            t = "".join(x.text or "" for x in r.findall(W + "t"))
+            if not t.strip():
+                continue
+            f = self.d.rpr(p, r)
+            if f["vert"]:          # 上下标（引用序号、脚注号）
+                continue
+            if CJK.search(t) and east and f["east"] != east:
+                self.bad(where, f"中文字体 {f['east']}，应为 {east}（“{t[:10]}”）")
+                return
+            if LAT.search(t) and latin and f["latin"] != latin and not re.search(
+                    r"consolas|courier|mono|symbol|cambria math", str(f["latin"]), re.I):
+                self.bad(where, f"西文字体 {f['latin']}，应为 {latin}（“{t[:10]}”）")
+                return
+            if size and f["sz"] != size:
+                self.bad(where, f"字号 {f['sz']}，应为 {size}")
+                return
+            if bold is not None and f["b"] != bold and not (allow_bold_runs and f["b"]):
+                self.bad(where, f"加粗={f['b']}，应为 {bold}（“{t[:10]}”）")
+                return
+
+    def check_para(self, p, where, jc=None, line=None, rule=None, first=None, before_lines=None, after_lines=None):
+        pp = self.d.ppr(p)
+        if jc and (pp["jc"] or "left") not in ([jc] if isinstance(jc, str) else jc):
+            self.bad(where, f"对齐 {pp['jc']}，应为 {jc}")
+        sp = pp["spacing"]
+        if line is not None:
+            got = (int(sp.get("line", 240)), sp.get("lineRule", "auto"))
+            want = [(line, r) for r in ([rule] if isinstance(rule, str) else rule)]
+            if got not in want:
+                self.bad(where, f"行距 {got}，应为 {want}")
+        if first is not None:
+            ind = pp["ind"]
+            chars = ind.get("firstLineChars")
+            val = int(chars) / 100 if chars is not None else int(ind.get("firstLine", 0)) / 240
+            if abs(val - first) > 0.05 or int(ind.get("left", 0) or 0) != 0 and first == 0:
+                self.bad(where, f"首行缩进 {val} 字符，应为 {first}")
+        if before_lines is not None and int(sp.get("beforeLines", 0)) != before_lines * 100:
+            self.bad(where, f"段前 {sp.get('beforeLines')}，应为 {before_lines} 行")
+        if after_lines is not None and int(sp.get("afterLines", 0)) != after_lines * 100:
+            self.bad(where, f"段后 {sp.get('afterLines')}，应为 {after_lines} 行")
+
+
+def pdf_pages(pdf):
+    """[(页高, [(x0, y0, x1, y1, 文字), …]), …]，y 从页顶算起。PyMuPDF 或 pypdfium2 有一个即可；都没有返回 None。"""
+    try:
+        import fitz
+        return [(pg.rect.height, [b[:5] for b in pg.get_text("blocks")]) for pg in fitz.open(pdf)]
+    except ImportError:
+        pass
+    try:
+        import pypdfium2
+    except ImportError:
+        return None
+    out = []
+    for pg in pypdfium2.PdfDocument(pdf):
+        h, tp, rows = pg.get_height(), pg.get_textpage(), []
+        for i in range(tp.count_rects()):
+            l, b, r, t = tp.get_rect(i)
+            y0, y1, s = h - t, h - b, tp.get_text_bounded(l, b, r, t)
+            row = next((x for x in rows if abs(x[1] + x[3] - y0 - y1) < 6), None)   # 同一行的片段并起来
+            if row:
+                row[:4] = [min(row[0], l), min(row[1], y0), max(row[2], r), max(row[3], y1)]
+                row[4].append((l, s))
+            else:
+                rows.append([l, y0, r, y1, [(l, s)]])
+        out.append((h, [(x0, y0, x1, y1, "".join(s for _, s in sorted(ps))) for x0, y0, x1, y1, ps in rows]))
+    return out
+
+
+def blank(p):
+    if not norm(text_of(p)) and p.find(".//" + W + "txbxContent") is not None and not has_pic(p):
+        return True
+    return not norm(text_of(p)) and p.find(".//" + W + "drawing") is None and p.find(".//" + W + "pict") is None \
+        and p.find(".//" + q("m:oMath")) is None and p.find(".//" + W + "object") is None
+
+
+def has_pic(p):
+    return any(etree.QName(e).localname in ("pic", "imagedata", "chart", "wpc", "wgp", "group")
+               for e in p.iter() if isinstance(e.tag, str)) or p.find(".//" + W + "object") is not None
+
+
+def check(path, pdf=None, orig=None):
+    d = Doc(path)
+    c = Checker(d)
+    els = list(d.body)
+    items = []   # (kind, el, text)
+    for el in els:
+        tag = etree.QName(el).localname
+        if tag == "p":
+            items.append(("p", el, text_of(el)))
+        elif tag == "tbl":
+            items.append(("tbl", el, ""))
+    # —— 分区：按标志性标题 ——
+    zone, zones = "front", []
+
+    def is_toc_entry(el):
+        sn = d.style_name(d.pstyle(el))
+        return sn.startswith("toc") or sn.startswith("目录 ") or el.find(".//" + W + "instrText") is not None \
+            and "PAGEREF" in "".join(x.text or "" for x in el.iter(W + "instrText"))
+
+    def is_h1(el, t):
+        return re.match(r"^1\s*\S", t.strip()) and d.ppr(el)["outline"] == 0 and not is_toc_entry(el)
+    for kind, el, t in items:
+        n = norm(t)
+        if kind == "p" and is_toc_entry(el):
+            pass
+        elif kind == "p":
+            if n == "摘要":
+                zone = "zh"
+            elif n.lower() == "abstract":
+                zone = "en"
+            elif n == "目录":
+                zone = "toc"
+            elif zone in ("zh", "en", "toc", "front") and is_h1(el, t):
+                zone = "body"
+            elif n == "参考文献":
+                zone = "refs"
+            elif re.match(r"^附录[0-9A-Za-z一二三四五六七八九十]{0,3}$", n):
+                zone = "appendix"
+            elif n == "致谢":
+                zone = "ack"
+            elif "独创性" in n and "声明" in n:
+                zone = "decl"
+        zones.append(zone)
+    seen = []
+    for z in zones:
+        if not seen or seen[-1] != z:
+            seen.append(z)
+    want_order = ["front", "decl", "zh", "en", "toc", "body", "refs", "appendix", "ack"]
+    ranks = [want_order.index(z) for z in seen]
+    if ranks != sorted(ranks) or len(set(seen)) != len(seen):
+        c.bad("装订顺序", " → ".join(seen))
+    for z, name in (("decl", "独创性及知识产权声明"), ("zh", "中文摘要"), ("en", "英文摘要"), ("toc", "目录"),
+                    ("refs", "参考文献"), ("ack", "致谢")):
+        if z not in seen:
+            c.bad("结构", f"缺少{name}（或没有认出它的标准标题）")
+
+    # —— 页面 / 分节 / 页码 ——
+    sects = [s for s in d.body.iter(W + "sectPr")]
+    for k, s in enumerate(sects):
+        sz, mar = s.find(W + "pgSz"), s.find(W + "pgMar")
+        if (int(sz.get(W + "w")), int(sz.get(W + "h"))) != (11906, 16838) or sz.get(W + "orient") == "landscape":
+            c.bad(f"第{k + 1}节", f"纸张 {sz.get(W + 'w')}x{sz.get(W + 'h')}，应为 A4 纵向")
+        got = tuple(int(mar.get(W + a)) for a in ("top", "bottom", "left", "right"))
+        if any(abs(g - w) > 10 for g, w in zip(got, (1440, 1440, 1701, 1247))):
+            c.bad(f"第{k + 1}节", f"页边距 {got}（twips），应为 上下2.54 左3 右2.2cm")
+        for ref in s.findall(W + "headerReference"):
+            c.bad(f"第{k + 1}节", "有页眉（规范：无须加页眉）")
+        fp = s.find(W + "footnotePr/" + W + "numFmt")
+        if fp is None or fp.get(W + "val") != "decimalEnclosedCircleChinese":
+            c.bad(f"第{k + 1}节", "脚注编号格式不是 ①②③")
+    sec_of, k = [], 0
+    for kind, el, t in items:
+        sec_of.append(k)
+        if kind == "p" and el.find(W + "pPr/" + W + "sectPr") is not None:
+            k += 1
+    rels = {r.get("Id"): r.get("Target") for r in etree.fromstring(d.z.read("word/_rels/document.xml.rels"))}
+
+    def sec_fmt(zone_name):
+        idx = next((i for i, z in enumerate(zones) if z == zone_name), None)
+        if idx is None:
+            return None
+        s = sects[sec_of[idx]]
+        pn = s.find(W + "pgNumType")
+        foot = s.find(W + "footerReference")
+        has_page = False
+        if foot is not None:
+            fx = d.z.read("word/" + rels[foot.get(q("r:id"))]).decode("utf8")
+            has_page = "PAGE" in fx
+        return (pn.get(W + "fmt", "decimal") if pn is not None else None,
+                pn.get(W + "start") if pn is not None else None, has_page)
+    exp = {"zh": ("upperRoman", "lowerRoman"), "toc": ("decimal",), "body": ("decimal",)}
+    for z, fmts in exp.items():
+        r = sec_fmt(z)
+        if r is None:
+            continue
+        if r[0] not in fmts or (z in ("toc", "body") and r[1] != "1") or not r[2]:
+            c.bad(f"页码[{z}]", f"格式={r[0]} 起始={r[1]} 页脚有PAGE={r[2]}")
+    r = sec_fmt("en")
+    if r and sec_fmt("zh") and sects[sec_of[zones.index("en")]] is not sects[sec_of[zones.index("zh")]] and r[1] == "1":
+        c.bad("页码[en]", "英文摘要页码应与中文摘要连续")
+    r = sec_fmt("front")
+    if r and r[0] is not None and "zh" in zones and sects[sec_of[zones.index("front")]] is not sects[sec_of[zones.index("zh")]]:
+        c.bad("页码[封面]", "封面/声明不应有页码")
+
+    # —— 封面：题目三号黑体加粗；副标题四号黑体；姓名、学号、专业、班级、指导教师三号宋体 ——
+    SONG, HEI, TNR = "宋体", "黑体", "Times New Roman"
+    want = {"title": (HEI, 16, True), "sub": (HEI, 14, False), "info": (SONG, 16, None)}
+    in_title = False
+    for i, (kind, el, t) in enumerate(items):
+        if zones[i] != "front":
+            break
+        for tr in (el.findall(W + "tr") if kind == "tbl" else [None]):
+            cells = [[el]] if tr is None else [tc.findall(".//" + W + "p") for tc in tr.findall(W + "tc")]
+            label = norm("".join(text_of(p) for p in cells[0]))
+            last = norm("".join(text_of(p) for p in cells[-1]))
+            if not label and not last:
+                continue
+            if last.startswith("——"):
+                part = "sub"
+            elif re.match(r"^(论文)?题目[:：]", label) or in_title and not label:
+                part = "title"
+            elif re.match(r"^(学生姓名|姓名|学号|专业|班级|指导教师)[:：]", label):
+                part = "info"
+            else:
+                in_title = False
+                continue
+            in_title = part == "title"
+            east, size, bold = want[part]
+            for ps in cells:
+                for p in ps:
+                    if norm(text_of(p)):
+                        c.check_font(p, f"[封面]“{norm(text_of(p))[:12]}”", east, None, size, bold)
+
+    # —— 逐段 ——
+    ref_n = 0
+    for i, (kind, el, t) in enumerate(items):
+        z = zones[i]
+        n = norm(t)
+        where = f"[{z}]“{n[:14]}”"
+        if kind == "tbl":
+            c.counts["表格"] += 1
+            mono = any(re.search(r"consolas|courier|mono", rf.get(W + "ascii", "") or "", re.I)
+                       for rf in el.iter(W + "rFonts"))
+            if z in ("front", "decl") or mono or el.find(".//" + q("m:oMath")) is not None \
+                    or el.find(".//" + W + "drawing") is not None:
+                continue
+            tb = el.find(W + "tblPr/" + W + "tblBorders")
+            if tb is None:
+                c.bad(where + "表格", "没有表格边框设置")
+                continue
+            top, bot = tb.find(W + "top"), tb.find(W + "bottom")
+            if top is None or top.get(W + "sz") != "12" or bot is None or bot.get(W + "sz") != "12":
+                c.bad(where + "表格", "上下线不是 1.5 磅")
+            for side in ("left", "right", "insideV", "insideH"):
+                e = tb.find(W + side)
+                if e is not None and e.get(W + "val") not in ("none", "nil"):
+                    c.bad(where + "表格", f"{side} 有线")
+            rows = el.findall(W + "tr")
+            if len(rows) > 1:
+                hb = rows[0].find(".//" + W + "tcBorders/" + W + "bottom")
+                if hb is None or hb.get(W + "sz") != "2":
+                    c.bad(where + "表格", "表头下线不是 0.25 磅")
+            j = i - 1
+            while j >= 0 and items[j][0] == "p" and blank(items[j][1]):
+                j -= 1
+            pt = norm(items[j][2]) if j >= 0 else ""
+            if z == "body" and not re.match(r"^续?表\s*\d", pt) and not (j >= 1 and re.match(r"^续?表\d", norm(items[j - 1][2]))):
+                c.bad(where + "表格", f"上方不是表题（上一段：“{pt[:12]}”）")
+            continue
+        if blank(el):
+            continue
+        sname = d.style_name(d.pstyle(el))
+        if z in ("body", "appendix") and el.find(".//" + W + "tab") is None and re.match(
+                r"^[^一-鿿]*[=＝<>≤≥][^一-鿿]*[（(](附录\d+-)?\d+([.\-－]\d+)?[)）]$", t.strip()):
+            c.bad(where, "公式编号没有用制表位放到行末（规范：公式居中，编号靠右）")
+        if re.search(r"code|代码|source|verbatim|公式|equation", sname):
+            continue
+        if z in ("zh", "en") and re.match(r"^(学生|指导|导师|专业|学院|姓名|班级|学号|author|tutor|student|adviser|"
+                                         r"advisor|supervisor|major)", n, re.I):
+            c.counts["摘要页附加信息行(跳过)"] += 1
+            continue
+        if z == "zh" and any(norm(x[2]).lower() == "abstract" for x in items[i + 1:i + 9]) \
+                and re.match(r"^[A-Za-z]", n):
+            z = "en"   # 英文题目在“Abstract”之上，归英文摘要页
+        if z == "zh":
+            if n == "摘要":
+                if t.strip() != "摘　要":
+                    c.bad(where, f"应写作“摘　要”（字间一个全角空格），实际 {t!r}")
+                c.check_font(el, where, HEI, None, 16, bold=False)
+                c.check_para(el, where, jc="center", line=240, rule="auto")
+            elif re.match(r"^关键[词字][:：]", n):
+                c.counts["中文关键词"] += 1
+                runs = [r for r in runs_of(el) if "".join(x.text or "" for x in r.findall(W + "t")).strip()]
+                if not d.rpr(el, runs[0])["b"]:
+                    c.bad(where, "“关键词”标签未加粗")
+                body = t.split("：", 1)[-1]
+                if re.search(r"[,，、]", body) or re.search(r"[；;。.]\s*$", body):
+                    c.bad(where, "关键词应以分号分隔、末尾不加标点")
+                c.check_font(el, where, SONG, None, 12, allow_bold_runs=True)
+            elif c.counts["中文题目"] == 0 and i + 1 < len(items) and any(
+                    norm(x[2]) == "摘要" for x in items[i + 1:i + 4]):
+                c.counts["中文题目"] += 1
+                c.check_font(el, where, HEI, None, 16, bold=True)
+                c.check_para(el, where, jc="center")
+            elif not n.startswith("——"):
+                c.check_font(el, where, SONG, TNR, 12, allow_bold_runs=True)
+                c.check_para(el, where, line=400, rule=["exact", "atLeast"])
+        elif z == "en":
+            if n.lower() == "abstract":
+                c.check_font(el, where, None, TNR, 16, bold=False)
+                c.check_para(el, where, jc="center")
+            elif re.match(r"^keywords?:", n, re.I):
+                c.counts["英文关键词"] += 1
+                if not t.startswith("Key Words:"):
+                    c.bad(where, f"应以“Key Words:”开头，实际 {t[:12]!r}")
+                runs = [r for r in runs_of(el) if "".join(x.text or "" for x in r.findall(W + "t")).strip()]
+                if not d.rpr(el, runs[0])["b"]:
+                    c.bad(where, "“Key Words”未加粗")
+                if re.search(r"[;；，]", t) or re.search(r"[,.;]\s*$", t):
+                    c.bad(where, "英文关键词应以逗号分隔、末尾不加标点")
+            elif i + 1 < len(items) and any(norm(x[2]).lower() == "abstract" for x in items[i + 1:i + 9]):
+                if not re.match(r"^(author|tutor|student|adviser)", n, re.I):
+                    c.check_font(el, where, None, TNR, 16, bold=True)
+                    c.check_para(el, where, jc="center")
+            else:
+                c.check_font(el, where, None, TNR, 12, allow_bold_runs=True)
+                c.check_para(el, where, line=400, rule=["exact", "atLeast"])
+        elif z == "toc":
+            if n == "目录":
+                if t.strip() != "目　　录":
+                    c.bad(where, f"应写作“目　　录”（两字间两个全角空格），实际 {t!r}")
+                c.check_font(el, where, HEI, None, 16)
+                c.check_para(el, where, jc="center", line=400, rule="exact", before_lines=1, after_lines=1)
+            elif "TOC" in "".join(x.text or "" for x in el.iter(W + "instrText")):
+                c.counts["目录域"] += 1
+        elif z == "body":
+            if sname.startswith("heading") or re.match(r"^\d{1,2}(\.\d{1,2}){0,2} \S", t) and len(n) <= 50 \
+                    and d.ppr(el)["outline"] is not None:
+                lv = len(re.match(r"^(\d{1,2}(?:\.\d{1,2}){0,2})", t.strip()).group(1).split(".")) \
+                    if re.match(r"^\d", t.strip()) else None
+                c.counts[f"h{lv}"] += 1
+                if lv == 1:
+                    c.check_font(el, where, HEI, TNR, 15, bold=False)
+                    c.check_para(el, where, jc=["left", "both"], line=600, rule="auto", first=0)
+                elif lv == 2:
+                    c.check_font(el, where, HEI, TNR, 14, bold=False)
+                    c.check_para(el, where, jc=["left", "both"], line=480, rule="auto", first=0)
+                elif lv == 3:
+                    c.check_font(el, where, SONG, TNR, 12, bold=True)
+                    c.check_para(el, where, jc=["left", "both"], line=360, rule="auto", first=0)
+                else:
+                    c.bad(where, "标题编号不是 1 / 1.1 / 1.1.1 形式")
+            elif re.match(r"^续?图\s*\d+([.\-－]\d+)?", t.strip()) and ("caption" in sname or "题注" in sname or len(n) <= 60 and not n.endswith("。")):
+                c.counts["图题"] += 1
+                if re.match(r"^续?[图表]\s*\d+[.\-－]\d", t.strip()):
+                    c.bad(where, "图表应全文顺序编号（图1、表1…），不用分章编号")
+                c.check_font(el, where, HEI, TNR, 10.5)
+                c.check_para(el, where, jc="center")
+                j = i - 1
+                while j >= 0 and items[j][0] == "p" and (blank(items[j][1]) or re.match(
+                        r"^([(（][a-z]|注[:：]|资料来源|数据来源|说明)", norm(items[j][2]))):
+                    j -= 1
+                if j >= 0 and items[j][0] == "p" and not has_pic(items[j][1]) and items[j][0] != "tbl":
+                    c.bad(where, "图题上方不是图片")
+            elif re.match(r"^续?表\s*\d+([.\-－]\d+)?", t.strip()) and ("caption" in sname or "题注" in sname or len(n) <= 60 and not n.endswith("。")):
+                c.counts["表题"] += 1
+                if re.match(r"^续?[图表]\s*\d+[.\-－]\d", t.strip()):
+                    c.bad(where, "图表应全文顺序编号（图1、表1…），不用分章编号")
+                c.check_font(el, where, HEI, TNR, 10.5)
+                c.check_para(el, where, jc="center")
+            elif has_pic(el) and len(n) <= 6:
+                c.counts["图片"] += 1
+                pp = d.ppr(el)["spacing"]
+                if pp.get("lineRule") == "exact":
+                    c.bad(where, "图片段落是固定行距，图片会被裁切")
+            elif el.find(".//" + q("m:oMathPara")) is not None:
+                c.counts["公式"] += 1
+            elif re.match(r"^(注[:：\d]|资料来源|数据来源|说明[:：]|单位[:：])", n) or re.match(r"^[(（][a-z][)）]", n):
+                if not re.match(r"^[(（][a-z][)）]", n):   # 子图题规范未规定字体，跟随图题即可
+                    c.check_font(el, where, SONG, None, None)
+            else:
+                c.counts["正文段"] += 1
+                c.check_font(el, where, SONG, TNR, 12, allow_bold_runs=True)
+                has_math = el.find(".//" + q("m:oMath")) is not None or el.find(".//" + W + "object") is not None \
+                    or el.find(".//" + W + "pict") is not None
+                c.check_para(el, where, jc="both", line=400, rule=["exact", "atLeast"] if has_math else "exact",
+                             first=None if el.find(W + "pPr/" + W + "numPr") is not None else 2)
+        elif z == "refs":
+            if n == "参考文献":
+                c.check_font(el, where, HEI, None, 16)
+                c.check_para(el, where, jc="center")
+            else:
+                m = re.match(r"^\[(\d+)\]", t)
+                if not m and not re.search(r"\[(M|C|G|N|J|D|R|S|P|A|Z|DB|CP|EB)(/OL)?\]", t):
+                    continue   # 夹在文献列表里的说明文字
+                ref_n += 1
+                if not m or int(m.group(1)) != ref_n:
+                    c.bad(where, f"参考文献序号应为 [{ref_n}]，实际 {t[:6]!r}")
+                c.check_font(el, where, SONG, TNR, 10.5)
+        elif z == "ack":
+            if n == "致谢":
+                if t.strip() != "致　谢":
+                    c.bad(where, f"应写作“致　谢”，实际 {t!r}")
+                c.check_font(el, where, HEI, None, 16)
+                c.check_para(el, where, jc="center")
+            else:
+                c.check_font(el, where, SONG, TNR, 12, allow_bold_runs=True)
+                c.check_para(el, where, line=400, rule=["exact", "atLeast"], first=2)
+        elif z == "appendix":
+            if re.match(r"^附录[0-9A-Za-z一二三四五六七八九十]{0,3}$", n):
+                c.counts["附录"] += 1
+                c.check_font(el, where, HEI, None, 16)
+                c.check_para(el, where, jc=["left", "both"])
+        elif z == "decl" and "独创性" in n:
+            c.check_font(el, where, SONG, None, 22, bold=True)
+            c.check_para(el, where, jc="center")
+    # 空行：标题上下各空一行
+    def blanks_around(pred):
+        for i, (kind, el, t) in enumerate(items):
+            if kind == "p" and pred(norm(t), zones[i]):
+                b4 = 0
+                j = i - 1
+                while j >= 0 and items[j][0] == "p" and blank(items[j][1]):
+                    b4, j = b4 + 1, j - 1
+                af = 0
+                j = i + 1
+                while j < len(items) and items[j][0] == "p" and blank(items[j][1]):
+                    af, j = af + 1, j + 1
+                yield norm(t), b4, af
+    for name, b4, af in blanks_around(lambda n, z: n in ("摘要", "参考文献", "致谢") or n.lower() == "abstract"):
+        if b4 < 1 or af != 1:
+            c.bad(f"空行“{name}”", f"标题上方 {b4} 行、下方 {af} 行（规范：上下各空一行）")
+    # 脚注
+    try:
+        fn = etree.fromstring(d.z.read("word/footnotes.xml"))
+        for f in fn.findall(W + "footnote"):
+            if f.get(W + "type"):
+                continue
+            for p in f.findall(W + "p"):
+                c.check_font(p, "[脚注]", SONG, None, 9)
+                c.counts["脚注"] += 1
+    except KeyError:
+        pass
+    if any("目录尚未生成" in text_of(p) for p in d.body.iter(W + "p")):
+        upd = d.z.read("word/settings.xml").decode("utf8")
+        if re.search(r'updateFields w:val="(true|1)"', upd):
+            c.notes.append("docx 里的目录还是占位文字（已设“打开时更新域”）：务必告诉用户用 Word 打开时选“是”，"
+                           "或在目录上右键 → 更新域 → 更新整个目录，否则交出去的论文没有目录")
+        else:
+            c.bad("目录", "目录还是占位文字，且没有设置打开时更新：运行 word_tools.py refresh")
+    instr = "".join(x.text or "" for x in d.body.iter(W + "instrText"))
+    if "STYLEREF" in instr:
+        c.bad("域", "残留 STYLEREF 域，更新后可能出错")
+
+    # —— PDF ——
+    pdoc = pdf_pages(pdf) if pdf else None
+    if pdf and pdoc is None:
+        c.bad("PDF", "PyMuPDF、pypdfium2 都没装（pip install pypdfium2），跳过了分页和域错误检查")
+    if pdoc:
+        pages = ["\n".join(b[4] for b in bl) for _, bl in pdoc]
+        c.counts["页数"] = len(pages)
+        for k, tx in enumerate(pages):
+            for bad_txt in ("错误！", "Error!", "未定义书签", "未找到引用源", "文档中没有指定样式的文字"):
+                if bad_txt in tx:
+                    c.bad(f"PDF第{k + 1}页", f"出现域错误文字“{bad_txt}”")
+        if any("目录尚未生成" in tx for tx in pages):
+            c.bad("目录", "PDF 里的目录还是占位文字：这份 PDF 没有更新目录，不能当作成品预览")
+        # 每个部分另起一页：它的第一段应是所在页的第一行文字
+        starts, last_text = {}, ""
+        for i, (kind, el, t) in enumerate(items):
+            if kind == "p" and not blank(el) and zones[i] not in starts:
+                # 声明标题常分两行（“西安财经大学”在上），页首应是上面那行
+                starts[zones[i]] = norm(last_text if zones[i] == "decl" and norm(last_text) == "西安财经大学" else t)[:8]
+            if kind == "p" and not blank(el):
+                last_text = t
+        prev_page = 1 if "front" in starts else 0   # 封面至少占第 1 页，后面的部分只能从第 2 页往后找
+        for z, head in starts.items():
+            if z == "front" or not head:
+                continue
+            found = None
+            for k in range(prev_page, len(pages)):
+                ph, bl = pdoc[k]
+                bl = sorted((b for b in bl if ph * 0.06 < b[1] < ph * 0.9),
+                            key=lambda b: (round(b[1]), b[0]))
+                lines = [norm(x) for b in bl for x in b[4].splitlines() if norm(x)]
+                # 页首几行里出现该部分的第一段（题目可能在“摘要”“Abstract”上方），且不是目录条目（末尾带页码）
+                if any(x.startswith(head[:4]) and (x == head or not re.search(r"\d+$", x)) for x in lines[:6]):
+                    found = k
+                    break
+            if found is None:
+                c.bad(f"分页[{z}]", f"“{head}”不是某页的第一行（没有另起一页）")
+            else:
+                c.counts[f"起始页_{z}"] = found + 1
+                prev_page = found
+                if z in ("toc", "body") and (found + 1) % 2 == 0:
+                    c.bad(f"奇数页[{z}]", f"{'目录' if z == 'toc' else '正文'}从第 {found + 1} 页（偶数页）开始，"
+                          "规范要求奇数页起排：运行 word_tools.py refresh --pad-odd")
+        # 页脚页码（含页底脚注文字），供人工核对“摘要 I II / 目录 1 2 / 正文 1 2 …”
+        labels = []
+        for ph, bl in pdoc:
+            foot = [b for b in bl if b[1] > ph * 0.9 and len(norm(b[4])) <= 6]
+            label = norm(max(foot, key=lambda b: b[1])[4]) if foot else ""   # 页码 = 最底下的短文字，不是脚注
+            labels.append(label or "-")
+        c.counts["页脚页码"] = ",".join(labels)
+    # —— 内容是否丢失 ——
+    if orig:
+        o = Doc(orig)
+        # 编号会被统一（图2-1→图1、（2-1）→（1））、副标题标签换成破折号：比对时都抹掉
+        unify = lambda s: re.sub(r"(?<=[图表])\d+([.\-－—–]\d+)?|[（(]\d+([.\-－—–]\d+)?[)）]$|^副标题|^——|[;；,，、:：。.]", "", s)
+        out_text = unify(norm("".join(text_of(p) for p in d.body.iter(W + "p"))).lower())
+        missing = []
+        for p in o.body.iter(W + "p"):
+            t = norm(text_of(p))
+            sn = o.style_name(o.pstyle(p))
+            if len(t) < 8 or sn.startswith("toc") or re.search(r"(\.{3,}|…{2,})\d*$", t) or "目录" in sn:
+                continue
+            core = re.sub(r"^(第[一二三四五六七八九十\d]+章|[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[)）]|"
+                          r"\d+(\.\d+)*[、.．]?|[\[［【]\d+[\]］】]|[【\[［](摘要|abstract|关键词|主题词|keywords?)[】\]］][:：]?|"
+                          r"(摘要|abstract)[:：]|(关键[词字]|主题词|key\s*words?)[:：]?)", "", t, flags=re.I)
+            probe = unify(core)[:20].lower()
+            if "更新域" in t:
+                continue
+            if probe and probe not in out_text:
+                missing.append(t[:30])
+        c.counts["原文段落缺失"] = len(missing)
+        for m in missing[:8]:
+            c.bad("内容缺失", m)
+    return c
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser(description="按西财《撰写规范》核对论文 .docx 的实际格式")
+    ap.add_argument("docx", help="要检查的论文 .docx")
+    ap.add_argument("--pdf", help="同一文件导出的 PDF（检查分页、域错误）")
+    ap.add_argument("--orig", help="修正前的原稿 .docx（检查内容有没有丢）")
+    a = ap.parse_args()
+    c = check(a.docx, a.pdf, a.orig)
+    print(f"== {a.docx}")
+    print("统计：" + "；".join(f"{k} {v}" for k, v in c.counts.items()))
+    if c.notes:
+        print(f"提醒 {len(c.notes)} 条（不算格式错误，但要告诉用户）")
+        for x in c.notes:
+            print("  *", x)
+    print(f"问题 {len(c.issues)} 条")
+    for x in c.issues[:80]:
+        print("  -", x)
+    if len(c.issues) > 80:
+        print(f"  …… 另有 {len(c.issues) - 80} 条未列出")
+    return 1 if c.issues else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

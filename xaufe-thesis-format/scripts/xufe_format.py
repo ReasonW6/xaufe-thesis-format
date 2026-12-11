@@ -1,0 +1,1835 @@
+# -*- coding: utf-8 -*-
+"""西安财经大学本科毕业论文（设计）格式引擎。
+
+fix_thesis.py（修正已有论文）与 build_thesis.py（从内容生成论文）共用本模块：
+两者都先得到一个按文档顺序排列的 Block 列表（每个段落/表格带一个 role），
+再调用 format_document() 套用《撰写规范》要求的全部格式。
+
+所有数值均出自《西安财经大学本科毕业论文（设计）撰写规范》，见 references/format-spec.md。
+"""
+import copy
+import re
+
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.opc.packuri import PackURI
+from docx.opc.part import Part
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.ns import nsdecls, qn
+from lxml import etree
+
+
+def W(tag):
+    return qn("w:" + tag)
+
+
+SONG, HEI, TNR = "宋体", "黑体", "Times New Roman"
+
+# 页面：A4 纵向；上下 2.54cm，左 3cm，右 2.2cm（单位 twips，1cm = 567）
+PAGE = dict(w=11906, h=16838, top=1440, bottom=1440, left=1701, right=1247, header=851, footer=851)
+TEXT_WIDTH = PAGE["w"] - PAGE["left"] - PAGE["right"]
+
+# 元素在 pPr / rPr / tcPr / tblPr 中的合法顺序（顺序错了 Word 可能报文件损坏）
+PPR_ORDER = ["pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr", "widowControl", "numPr",
+             "suppressLineNumbers", "pBdr", "shd", "tabs", "suppressAutoHyphens", "kinsoku", "wordWrap",
+             "overflowPunct", "topLinePunct", "autoSpaceDE", "autoSpaceDN", "bidi", "adjustRightInd",
+             "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents", "suppressOverlap", "jc",
+             "textDirection", "textAlignment", "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr",
+             "sectPr", "pPrChange"]
+RPR_ORDER = ["rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline",
+             "shadow", "emboss", "imprint", "noProof", "snapToGrid", "vanish", "webHidden", "color", "spacing",
+             "w", "kern", "position", "sz", "szCs", "highlight", "u", "effect", "bdr", "shd", "fitText",
+             "vertAlign", "rtl", "cs", "em", "lang", "eastAsianLayout", "specVanish", "oMath"]
+TCPR_ORDER = ["cnfStyle", "tcW", "gridSpan", "hMerge", "vMerge", "tcBorders", "shd", "noWrap", "tcMar",
+              "textDirection", "tcFitText", "vAlign", "hideMark"]
+TBLPR_ORDER = ["tblStyle", "tblpPr", "tblOverlap", "bidiVisual", "tblStyleRowBandSize", "tblStyleColBandSize",
+               "tblW", "jc", "tblCellSpacing", "tblInd", "tblBorders", "shd", "tblLayout", "tblCellMar",
+               "tblLook"]
+
+ROLES_HELP = """\
+blank            空行
+cover            封面内容（保持原样）
+cover_title      封面“论文题目”行（三号黑体加粗）
+cover_info       封面姓名/学号/专业/班级/指导教师行（三号宋体）
+decl_title       声明页标题（二号宋体加粗居中）
+decl_body        声明正文（小四宋体）
+decl_sign        声明签名/专业/学号/日期行（仅统一字体）
+zh_title         中文摘要页上的论文题目（三号黑体加粗居中）
+zh_subtitle      副标题（四号黑体居中，前加破折号）
+zh_abs_heading   “摘 要”二字
+zh_keywords      中文关键词行
+en_title         英文题目
+en_abs_heading   “Abstract”
+en_keywords      英文关键词行
+toc_heading      “目录”标题（会被重新生成）
+toc              旧目录内容（会被删除并重新生成）
+h1 / h2 / h3     一、二、三级标题
+body             正文段落（摘要内容、致谢内容、附录内容也用它）
+figure           图片所在段
+fig_caption      图题（图下方）
+tbl_caption      表题（表上方）
+tbl_unit         表右上方的单位说明
+tbl_note         表注 / 资料来源
+tbl              表格
+equation         独立成行的公式
+ref_heading      “参考文献”标题
+ref_item         参考文献条目
+appendix_heading “附录”“附录1”
+appendix_title   附录的标题
+app_sub          附录内部的小标题（如 A.1）
+ack_heading      “致谢”标题
+other            其他（保持原样）
+"""
+ROLES = [ln.split()[0] for ln in ROLES_HELP.splitlines() if ln.strip()] + ["h2", "h3", "toc_field"]
+
+
+# ───────────────────────── 基础 XML 工具 ─────────────────────────
+
+def _insert_ordered(parent, el, order):
+    name = etree.QName(el).localname
+    idx = order.index(name) if name in order else len(order)
+    for child in parent:
+        cname = etree.QName(child).localname
+        cidx = order.index(cname) if cname in order else len(order)
+        if cidx > idx:
+            child.addprevious(el)
+            return el
+    parent.append(el)
+    return el
+
+
+def _set_child(parent, tag, order, **attrs):
+    """替换（或新建）parent 下的 w:tag 子元素，属性值为 None 的忽略。"""
+    old = parent.find(W(tag))
+    if old is not None:
+        parent.remove(old)
+    el = OxmlElement("w:" + tag)
+    for k, v in attrs.items():
+        if v is not None:
+            el.set(W(k), str(v))
+    return _insert_ordered(parent, el, order)
+
+
+def _drop(parent, *tags):
+    for tag in tags:
+        for el in parent.findall(W(tag)):
+            parent.remove(el)
+
+
+_RUN_CONTAINERS = {W(t) for t in ("hyperlink", "ins", "smartTag", "fldSimple", "sdt", "sdtContent",
+                                  "customXml", "dir", "bdo")}
+
+
+def iter_runs(el):
+    """段落自身的 run（含超链接、修订插入内的），不进入文本框，避免动到图形里的文字。"""
+    for c in el:
+        if c.tag == W("r"):
+            yield c
+        elif c.tag in _RUN_CONTAINERS:
+            yield from iter_runs(c)
+
+
+def text_nodes(p):
+    for r in iter_runs(p):
+        for c in r:
+            if c.tag in (W("t"), W("tab"), W("noBreakHyphen")):
+                yield c
+
+
+def para_text(p):
+    # 不间断连字符（Word 题注“图 2-1”里章号后的“-”就是它）按“-”算
+    return "".join("\t" if c.tag == W("tab") else "-" if c.tag == W("noBreakHyphen") else (c.text or "")
+                   for c in text_nodes(p))
+
+
+def norm(s):
+    """去掉所有空白（含全角空格），用于匹配“摘 要”“致  谢”这类写法。"""
+    return re.sub(r"[\s　 ]+", "", s or "")
+
+
+def has_field(p):
+    return p.find(".//" + W("fldChar")) is not None or p.find(".//" + W("fldSimple")) is not None
+
+
+def strip_leading(p, n):
+    """从段首删掉 n 个字符（跨 run）。"""
+    for c in list(text_nodes(p)):
+        if n <= 0:
+            break
+        if c.tag in (W("tab"), W("noBreakHyphen")):
+            c.getparent().remove(c)
+            n -= 1
+        else:
+            t = c.text or ""
+            take = min(n, len(t))
+            c.text = t[take:]
+            n -= take
+
+
+def prepend_text(p, s):
+    for c in text_nodes(p):
+        if c.tag == W("t"):
+            c.text = s + (c.text or "")
+            c.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            return
+    r = OxmlElement("w:r")
+    t = OxmlElement("w:t")
+    t.text = s
+    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    r.append(t)
+    p.append(r)
+
+
+EQ_NUM = re.compile(r"^(?P<f>[^一-鿿]*?[=＝≤≥<>][^一-鿿]*?)[\s　]+(?P<n>[（(](?:附录\d+-)?\d+(?:[-.]\d+)?[)）])$")
+
+
+def tab_equation(p):
+    """纯文字公式“y = ax + b    (1)”改成“⇥公式⇥(1)”，由公式样式的制表位居中公式、编号靠右。"""
+    t = para_text(p)
+    strip_leading(p, len(t) - len(t.lstrip()))
+    t = para_text(p)
+    m = EQ_NUM.match(t.rstrip())
+    if not m or "\t" in t:
+        return False
+    a, b, off = m.end("f"), m.start("n"), 0
+    for c in list(text_nodes(p)):
+        s, n = c.text or "", len(c.text or "")
+        if off <= a <= off + n:            # 在这里断开，删掉空白并插入制表符
+            c.text = s[:a - off]
+            tab, rest = OxmlElement("w:tab"), OxmlElement("w:t")
+            rest.text = s[min(n, b - off):]
+            rest.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            c.addnext(tab)
+            tab.addnext(rest)
+            b, a = b - off - n, -1
+        elif a < 0 and b > 0:              # 跨 run 的空白
+            c.text = s[min(n, b):]
+            b -= n
+        off += n
+    first = next(text_nodes(p))
+    first.addprevious(OxmlElement("w:tab"))
+    return True
+
+
+def replace_span(p, a, b, new):
+    """把段落文字的 [a, b) 换成 new（可跨 run），new 放进 a 所在的 run。"""
+    off, done = 0, False
+    for c in list(text_nodes(p)):
+        s = (c.text or "") if c.tag == W("t") else "x"
+        lo, hi = max(a - off, 0), min(b - off, len(s))
+        if lo < hi or (not done and lo == hi == a - off):
+            if c.tag == W("t"):
+                c.text = s[:lo] + ("" if done else new) + s[hi:]
+                c.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            elif done:
+                c.getparent().remove(c)
+            else:
+                t = OxmlElement("w:t")
+                t.text = new
+                c.getparent().replace(c, t)
+            done = True
+        off += len(s)
+
+
+def set_para_text(p, s):
+    """把段落文字整体换成 s，保留第一个 run 的属性。"""
+    first = True
+    for c in list(text_nodes(p)):
+        if first and c.tag == W("t"):
+            c.text = s
+            c.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            first = False
+        else:
+            c.getparent().remove(c)
+    if first:
+        prepend_text(p, s)
+
+
+def make_run(text, bold=None, italic=None, vert=None, cjk_hint=True):
+    r = OxmlElement("w:r")
+    rPr = OxmlElement("w:rPr")
+    if cjk_hint and re.search(r"[⺀-鿿＀-￯“”‘’…—]", text):
+        rf = OxmlElement("w:rFonts")
+        rf.set(W("hint"), "eastAsia")
+        rPr.append(rf)
+    if bold:
+        rPr.append(OxmlElement("w:b"))
+        rPr.append(OxmlElement("w:bCs"))
+    if italic:
+        rPr.append(OxmlElement("w:i"))
+        rPr.append(OxmlElement("w:iCs"))
+    if vert:
+        va = OxmlElement("w:vertAlign")
+        va.set(W("val"), vert)
+        rPr.append(va)
+    if len(rPr):
+        r.append(rPr)
+    t = OxmlElement("w:t")
+    t.text = text
+    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    r.append(t)
+    return r
+
+
+def new_para(*runs):
+    p = OxmlElement("w:p")
+    for r in runs:
+        p.append(r)
+    return p
+
+
+# ───────────────────────── 段落特征 ─────────────────────────
+
+def _is_equation_object(obj):
+    for el in obj.iter():
+        if etree.QName(el).localname == "OLEObject":
+            prog = el.get("ProgID", "")
+            return prog.startswith("Equation") or "MathType" in prog
+    return False
+
+
+def has_image(p):
+    for r in iter_runs(p):
+        for c in r:
+            name = etree.QName(c).localname
+            if name in ("drawing", "pict", "AlternateContent"):
+                return True
+            if name == "object" and not _is_equation_object(c):
+                return True
+    return False
+
+
+def has_picture(p):
+    """真正的插图：嵌入型图形，或浮动的图片 / 图表 / 绘图画布 / 组合图形 / SmartArt / 嵌入对象。
+    单独的浮动文本框、线条不算——模板里常见的“格式说明框”就是这种，不能把所在段落当成图。"""
+    for r in iter_runs(p):
+        for c in r:
+            name = etree.QName(c).localname
+            if name == "object" and not _is_equation_object(c):
+                return True
+            if name not in ("drawing", "pict", "AlternateContent"):
+                continue
+            names = {etree.QName(e).localname for e in c.iter() if isinstance(e.tag, str)}
+            if names & {"pic", "chart", "wpc", "wgp", "imagedata", "group", "relIds"}:
+                return True
+            if "inline" in names and not names & {"txbx", "txbxContent"}:
+                return True
+    return False
+
+
+def has_math(p):
+    if p.find(".//" + qn("m:oMath")) is not None:
+        return True
+    return any(c.tag == W("object") and _is_equation_object(c) for r in iter_runs(p) for c in r)
+
+
+_TALL_MATH = {"f", "nary", "m", "eqArr", "rad", "limLow", "limUpp", "groupChr", "borderBox", "sPre"}
+
+
+def has_tall_math(p):
+    """段落里嵌着比一行高的公式（分式、求和、矩阵、根式……或 MathType 对象）。"""
+    for om in p.iter(qn("m:oMath")):
+        if any(etree.QName(e).localname in _TALL_MATH for e in om.iter() if isinstance(e.tag, str)):
+            return True
+    return any(c.tag == W("object") and _is_equation_object(c) for r in iter_runs(p) for c in r)
+
+
+def page_breaks(p):
+    return [br for r in iter_runs(p) for br in r.findall(W("br")) if br.get(W("type")) == "page"]
+
+
+def is_blank(p):
+    if norm(para_text(p)) or has_image(p) or has_math(p):
+        return False
+    return all(p.find(".//" + W(t)) is None
+               for t in ("object", "fldChar", "fldSimple", "footnoteReference", "endnoteReference"))
+
+
+class Block:
+    """文档主体里的一个顶层元素：段落(p)、表格(tbl) 或其他(other)。"""
+    __slots__ = ("el", "kind", "role", "zone", "why", "brk")
+
+    def __init__(self, el, kind, role="body", why=""):
+        self.el, self.kind, self.role, self.why = el, kind, role, why
+        self.zone, self.brk = "cover", False
+
+    @property
+    def text(self):
+        if self.kind == "p":
+            return para_text(self.el)
+        if self.kind == "tbl":
+            return "".join(t.text or "" for t in self.el.iter(W("t")))
+        return ""
+
+
+# ───────────────────────── 分区 ─────────────────────────
+# zone 决定分节与页码：cover/decl 无页码；zh_abs/en_abs 罗马数字；toc 独立阿拉伯数字；其余从 1 起。
+
+_ZONE_START = {"decl_title": "decl", "zh_title": "zh_abs", "zh_abs_heading": "zh_abs", "en_title": "en_abs",
+               "en_abs_heading": "en_abs", "toc_heading": "toc", "toc": "toc", "toc_field": "toc",
+               "ref_heading": "refs", "appendix_heading": "appendix", "ack_heading": "ack"}
+_PRE_BODY = ("cover", "decl", "zh_abs", "en_abs", "toc")
+_FRONT_ROLES = {"blank", "toc", "toc_heading", "toc_field", "zh_title", "zh_subtitle", "zh_abs_heading",
+                "zh_keywords", "en_title", "en_abs_heading", "en_keywords"}
+_NEUTRAL = {"figure", "other", "blank"}
+
+
+class ZoneTracker:
+    """按文档顺序逐个喂入 role，返回该块所在的分区。"""
+
+    def __init__(self):
+        self.zone, self.seen_kw = "cover", False
+
+    def feed(self, r):
+        if r in _NEUTRAL:   # 图片、文本框、空段不说明“到了哪个部分”
+            return self.zone
+        if r in _ZONE_START:
+            self.zone = _ZONE_START[r]
+        elif r == "h1" and self.zone in _PRE_BODY:
+            self.zone = "body"
+        elif self.zone == "toc" and r not in _FRONT_ROLES:
+            self.zone = "body"
+        elif self.zone in ("zh_abs", "en_abs") and self.seen_kw and r not in _FRONT_ROLES:
+            self.zone = "body"
+        if r in ("zh_keywords", "en_keywords"):
+            self.seen_kw = True
+        elif r in ("zh_title", "zh_abs_heading", "en_title", "en_abs_heading"):
+            self.seen_kw = False
+        return self.zone
+
+
+def compute_zones(blocks):
+    zt = ZoneTracker()
+    for b in blocks:
+        b.zone = zt.feed(b.role)
+    # 摘要和目录之间夹着的说明文字（没有一级标题）仍属于摘要，不算正文
+    i = 0
+    while i < len(blocks):
+        if blocks[i].zone != "body":
+            i += 1
+            continue
+        j = i
+        while j < len(blocks) and blocks[j].zone == "body":
+            j += 1
+        prev = blocks[i - 1].zone if i else None
+        if prev in ("zh_abs", "en_abs") and j < len(blocks) and blocks[j].zone == "toc" \
+                and not any(b.role == "h1" for b in blocks[i:j]):
+            for b in blocks[i:j]:
+                b.zone = prev
+        i = j
+    # 空行归属于它后面的内容块：页首的空行要跟着标题一起换页
+    nxt = None
+    for b in reversed(blocks):
+        if b.role == "blank":
+            if nxt is not None:
+                b.zone = nxt
+        else:
+            nxt = b.zone
+    return blocks
+
+
+# ───────────────────────── 样式 ─────────────────────────
+
+def _rpr_xml(east=None, latin=None, size=None, bold=None):
+    rPr = OxmlElement("w:rPr")
+    if east or latin:
+        rf = OxmlElement("w:rFonts")
+        if latin:
+            rf.set(W("ascii"), latin)
+            rf.set(W("hAnsi"), latin)
+            rf.set(W("cs"), latin)
+        if east:
+            rf.set(W("eastAsia"), east)
+        rPr.append(rf)
+    if bold is not None:
+        for tag in ("b", "bCs"):
+            el = OxmlElement("w:" + tag)
+            if not bold:
+                el.set(W("val"), "0")
+            rPr.append(el)
+    if size:
+        for tag in ("sz", "szCs"):
+            el = OxmlElement("w:" + tag)
+            el.set(W("val"), str(int(size * 2)))
+            rPr.append(el)
+    return rPr
+
+
+def _ppr_xml(jc=None, line=None, rule=None, before=None, after=None, before_lines=None, after_lines=None,
+             first_chars=None, left_chars=None, keep_next=False, outline=None, tabs=None, snap=None):
+    pPr = OxmlElement("w:pPr")
+    if keep_next:
+        pPr.append(OxmlElement("w:keepNext"))
+        pPr.append(OxmlElement("w:keepLines"))
+    if tabs:
+        tb = OxmlElement("w:tabs")
+        for val, pos, leader in tabs:
+            t = OxmlElement("w:tab")
+            t.set(W("val"), val)
+            if leader:
+                t.set(W("leader"), leader)
+            t.set(W("pos"), str(pos))
+            tb.append(t)
+        pPr.append(tb)
+    if snap is not None:
+        el = OxmlElement("w:snapToGrid")
+        el.set(W("val"), "1" if snap else "0")
+        pPr.append(el)
+    sp = OxmlElement("w:spacing")
+    sp.set(W("before"), str(before or 0))
+    sp.set(W("after"), str(after or 0))
+    if before_lines is not None:
+        sp.set(W("beforeLines"), str(before_lines))
+    if after_lines is not None:
+        sp.set(W("afterLines"), str(after_lines))
+    if line:
+        sp.set(W("line"), str(line))
+        sp.set(W("lineRule"), rule or "auto")
+    pPr.append(sp)
+    ind = OxmlElement("w:ind")
+    ind.set(W("left"), str(int((left_chars or 0) * 2.4)))
+    ind.set(W("leftChars"), str(left_chars or 0))
+    ind.set(W("firstLine"), str(int((first_chars or 0) * 2.4)))
+    ind.set(W("firstLineChars"), str(first_chars or 0))
+    pPr.append(ind)
+    el = OxmlElement("w:jc")
+    el.set(W("val"), jc or "both")
+    pPr.append(el)
+    if outline is not None:
+        el = OxmlElement("w:outlineLvl")
+        el.set(W("val"), str(outline))
+        pPr.append(el)
+    return pPr
+
+
+EXACT20 = dict(line=400, rule="exact")   # 固定值 20 磅
+SINGLE = dict(line=240, rule="auto")     # 单倍行距
+
+# key: (样式名, 新建时的 styleId, 段落属性, 字符属性)。全部基于 Normal。
+STYLE_DEFS = {
+    "normal":   ("Normal", "Normal", dict(jc="both", **EXACT20), dict(east=SONG, latin=TNR, size=12)),
+    "body":     ("论文正文", "XufeBody", dict(jc="both", first_chars=200, **EXACT20), {}),
+    "h1":       ("heading 1", "Heading1", dict(jc="left", line=600, keep_next=True, outline=0),
+                 dict(east=HEI, latin=TNR, size=15, bold=False)),
+    "h2":       ("heading 2", "Heading2", dict(jc="left", line=480, keep_next=True, outline=1),
+                 dict(east=HEI, latin=TNR, size=14, bold=False)),
+    "h3":       ("heading 3", "Heading3", dict(jc="left", line=360, keep_next=True, outline=2),
+                 dict(east=SONG, latin=TNR, size=12, bold=True)),
+    "title":    ("论文题目", "XufeTitle", dict(jc="center", **SINGLE),
+                 dict(east=HEI, latin=TNR, size=16, bold=True)),
+    "subtitle": ("论文副标题", "XufeSubtitle", dict(jc="center", **SINGLE), dict(east=HEI, latin=TNR, size=14)),
+    "front":    ("摘要标题", "XufeFrontHeading", dict(jc="center", **SINGLE), dict(east=HEI, latin=TNR, size=16)),
+    "plain":    ("无缩进正文", "XufePlain", dict(jc="left", **EXACT20), {}),
+    "toc_head": ("目录标题", "XufeTocHeading",
+                 dict(jc="center", before=400, after=400, before_lines=100, after_lines=100, **EXACT20),
+                 dict(east=HEI, latin=TNR, size=16)),
+    "toc1":     ("toc 1", "TOC1", dict(jc="both", tabs=[("right", TEXT_WIDTH, "dot")], **EXACT20), {}),
+    "toc2":     ("toc 2", "TOC2", dict(jc="both", left_chars=200, tabs=[("right", TEXT_WIDTH, "dot")], **EXACT20), {}),
+    "toc3":     ("toc 3", "TOC3", dict(jc="both", left_chars=400, tabs=[("right", TEXT_WIDTH, "dot")], **EXACT20), {}),
+    "figure":   ("图片", "XufeFigure", dict(jc="center", keep_next=True, **SINGLE), {}),
+    "caption":  ("caption", "Caption", dict(jc="center", **EXACT20), dict(east=HEI, latin=TNR, size=10.5)),
+    "tbl_text": ("表格文字", "XufeTableText", dict(jc="center", snap=False, **SINGLE), dict(size=10.5)),
+    "tbl_note": ("表注", "XufeTableNote", dict(jc="left", **SINGLE), dict(size=9)),
+    "equation": ("公式", "XufeEquation",
+                 dict(jc="left", tabs=[("center", TEXT_WIDTH // 2, None), ("right", TEXT_WIDTH, None)], **SINGLE), {}),
+    "back":     ("后置标题", "XufeBackHeading", dict(jc="center", outline=0, **SINGLE),
+                 dict(east=HEI, latin=TNR, size=16)),
+    "appendix": ("附录标题", "XufeAppendixHeading", dict(jc="left", outline=0, **SINGLE),
+                 dict(east=HEI, latin=TNR, size=16)),
+    "app_title": ("附录题目", "XufeAppendixTitle", dict(jc="center", **SINGLE), dict(east=HEI, latin=TNR, size=16)),
+    # 附录内的小标题：规范未规定，按正文字号加粗、不进目录
+    "app_sub":  ("附录小标题", "XufeAppendixSub", dict(jc="left", line=360, keep_next=True),
+                 dict(east=SONG, latin=TNR, size=12, bold=True)),
+    "ref":      ("参考文献条目", "XufeReference", dict(jc="left", **EXACT20), dict(size=10.5)),
+    "decl":     ("声明标题", "XufeDeclTitle", dict(jc="center", line=360), dict(east=SONG, latin=TNR, size=22, bold=True)),
+    "footnote": ("footnote text", "FootnoteText", dict(jc="left", first_chars=200, snap=False, **SINGLE), dict(size=9)),
+    "footer":   ("footer", "Footer", dict(jc="center", snap=False, **SINGLE), dict(size=9)),
+    "header":   ("header", "Header", dict(jc="center", snap=False, **SINGLE), dict(size=9)),
+}
+
+
+def _find_style(styles_el, name):
+    for st in styles_el.findall(W("style")):
+        nm = st.find(W("name"))
+        if st.get(W("type")) == "paragraph" and nm is not None and nm.get(W("val"), "").lower() == name.lower():
+            return st
+    return None
+
+
+def ensure_styles(doc):
+    """把规范要求写进样式表（已有同名样式则覆盖其定义），返回 key → styleId。"""
+    styles_el = doc.styles.element
+    ids = {st.get(W("styleId")) for st in styles_el.findall(W("style"))}
+    out = {}
+
+    normal = next((st for st in styles_el.findall(W("style"))
+                   if st.get(W("type")) == "paragraph" and st.get(W("default")) in ("1", "true")), None)
+    if normal is None:
+        normal = _find_style(styles_el, "Normal")
+
+    for key, (name, sid, ppr, rpr) in STYLE_DEFS.items():
+        st = normal if key == "normal" else _find_style(styles_el, name)
+        if st is None:
+            while sid in ids:
+                sid += "X"
+            ids.add(sid)
+            st = OxmlElement("w:style")
+            st.set(W("type"), "paragraph")
+            st.set(W("styleId"), sid)
+            if sid.startswith("Xufe"):
+                st.set(W("customStyle"), "1")
+            nm = OxmlElement("w:name")
+            nm.set(W("val"), name)
+            st.append(nm)
+            st.append(OxmlElement("w:qFormat"))
+            styles_el.append(st)
+        _drop(st, "pPr", "rPr", "basedOn", "next", "semiHidden", "unhideWhenUsed")
+        out[key] = st.get(W("styleId"))
+        anchor = st.find(W("aliases"))
+        if anchor is None:
+            anchor = st.find(W("name"))
+        if key != "normal":
+            based = OxmlElement("w:basedOn")
+            based.set(W("val"), out["normal"])
+            anchor.addnext(based)
+            anchor = based
+        st.append(_ppr_xml(**ppr))
+        if rpr:
+            st.append(_rpr_xml(**rpr))
+        st.set("_next", "body" if key in ("h1", "h2", "h3", "body", "front", "back", "appendix", "app_title") else "")
+
+    # 标题、正文回车后接“论文正文”，在空白模板里直接写就是对的格式
+    for st in styles_el.findall(W("style")):
+        nxt = st.attrib.pop("_next", None)
+        if nxt:
+            el = OxmlElement("w:next")
+            el.set(W("val"), out[nxt])
+            anchor = st.find(W("basedOn"))
+            if anchor is None:
+                anchor = st.find(W("name"))
+            anchor.addnext(el)
+
+    # 文档默认字体：避免主题字体（等线/Calibri）漏出来
+    dd = styles_el.find(W("docDefaults"))
+    if dd is None:
+        dd = OxmlElement("w:docDefaults")
+        styles_el.insert(0, dd)
+    rpd = dd.find(W("rPrDefault"))
+    if rpd is None:
+        rpd = OxmlElement("w:rPrDefault")
+        dd.insert(0, rpd)
+    _drop(rpd, "rPr")
+    rPr = _rpr_xml(east=SONG, latin=TNR)
+    lang = OxmlElement("w:lang")
+    lang.set(W("val"), "en-US")
+    lang.set(W("eastAsia"), "zh-CN")
+    rPr.append(lang)
+    rpd.append(rPr)
+    return out
+
+
+def _keep_rstyles(doc):
+    keep = set()
+    for st in doc.styles.element.findall(W("style")):
+        nm = st.find(W("name"))
+        if st.get(W("type")) == "character" and nm is not None and nm.get(W("val"), "").lower() in (
+                "hyperlink", "followedhyperlink", "footnote reference", "endnote reference",
+                "annotation reference", "placeholder text"):
+            keep.add(st.get(W("styleId")))
+            # 只保留颜色、下划线、上标等，字体字号跟随所在段落（有的模板把超链接样式写死成宋体小四）
+            rPr = st.find(W("rPr"))
+            if rPr is not None:
+                _drop(rPr, "rFonts", "sz", "szCs")
+    return keep
+
+
+# ───────────────────────── 段落 / run 格式 ─────────────────────────
+
+def reset_ppr(p, style_id, keep=()):
+    """清掉段落的直接格式，只留样式引用（和 keep 中列出的属性），让样式说了算。"""
+    old = p.find(W("pPr"))
+    kept = []
+    if old is not None:
+        kept = [el for tag in keep for el in old.findall(W(tag))]
+        p.remove(old)
+    pPr = OxmlElement("w:pPr")
+    p.insert(0, pPr)
+    ps = OxmlElement("w:pStyle")
+    ps.set(W("val"), style_id)
+    pPr.append(ps)
+    for el in kept:
+        _insert_ordered(pPr, el, PPR_ORDER)
+    return pPr
+
+
+_SPECIAL_FONTS = re.compile(r"symbol|wingdings|webdings|mt extra|cambria math|euclid|marlett", re.I)
+# 等宽字体：代码清单要保持等宽，否则缩进对不齐、没法读
+MONO_FONTS = re.compile(r"consolas|courier|menlo|monaco|mono\b|source code|fira code|cascadia|lucida console|"
+                        r"inconsolata|等宽", re.I)
+
+
+def clean_runs(p, keep_rstyles=(), bold="keep"):
+    """去掉 run 上手工刷的字体/字号/颜色，交给段落样式。保留斜体、上下标、下划线。
+    bold='keep' 保留加粗（正文里的强调），'drop' 去掉（标题/图表题是否加粗由规范决定）。"""
+    for r in iter_runs(p):
+        rPr = r.find(W("rPr"))
+        if rPr is None:
+            continue
+        rf = rPr.find(W("rFonts"))
+        fonts = " ".join(rf.attrib.values()) if rf is not None else ""
+        if rf is not None and not _SPECIAL_FONTS.search(fonts) and not MONO_FONTS.search(fonts):
+            hint = rf.get(W("hint"))
+            rPr.remove(rf)
+            if hint == "eastAsia":
+                _set_child(rPr, "rFonts", RPR_ORDER, hint="eastAsia")
+        _drop(rPr, "sz", "szCs", "color", "highlight", "shd", "spacing", "w", "kern", "fitText", "em")
+        if bold == "drop":
+            _drop(rPr, "b", "bCs")
+        rs = rPr.find(W("rStyle"))
+        if rs is not None and rs.get(W("val")) not in keep_rstyles:
+            rPr.remove(rs)
+        if not len(rPr):
+            r.remove(rPr)
+
+
+def force_font(p, east, latin, size, bold=None):
+    """只改字体字号（不动段落布局），用于封面和声明签名行。"""
+    for r in iter_runs(p):
+        rPr = r.find(W("rPr"))
+        if rPr is None:
+            rPr = OxmlElement("w:rPr")
+            r.insert(0, rPr)
+        _set_child(rPr, "rFonts", RPR_ORDER, ascii=latin, hAnsi=latin, eastAsia=east, cs=latin)
+        _set_child(rPr, "sz", RPR_ORDER, val=int(size * 2))
+        _set_child(rPr, "szCs", RPR_ORDER, val=int(size * 2))
+        if bold is not None:
+            _drop(rPr, "b", "bCs")
+            if bold:
+                _insert_ordered(rPr, OxmlElement("w:b"), RPR_ORDER)
+                _insert_ordered(rPr, OxmlElement("w:bCs"), RPR_ORDER)
+
+
+def set_ppr(p, tag, **attrs):
+    pPr = p.find(W("pPr"))
+    if pPr is None:
+        pPr = OxmlElement("w:pPr")
+        p.insert(0, pPr)
+    return _set_child(pPr, tag, PPR_ORDER, **attrs)
+
+
+# ───────────────────────── 标题编号 ─────────────────────────
+
+_CN = "一二三四五六七八九十百零〇"
+HEADING_NUM = re.compile(
+    r"^\s*(?:第[%s\d]+[章节部分篇]|\d{1,2}(?:[\.．]\d{1,2})*[\.．、]?(?![\d年月日%%％个种类项])"
+    r"|[%s]+[、\.．]|[（(][%s\d]+[)）])[\s　]*" % (_CN, _CN, _CN))
+
+
+def renumber_headings(blocks, rep):
+    """把正文各级标题统一成 1 / 1.1 / 1.1.1（编号为普通文字，后空一格）。"""
+    c = [0, 0, 0]
+    for b in blocks:
+        if b.zone != "body" or b.role not in ("h1", "h2", "h3"):
+            continue
+        lv = int(b.role[1])
+        c[lv - 1] += 1
+        for k in range(lv, 3):
+            c[k] = 0
+        if lv > 1 and c[0] == 0:
+            rep.warn(f"标题“{norm(b.text)[:20]}”出现在第一个一级标题之前，编号可能不对，请检查标题层级")
+        number = ".".join(str(x) for x in c[:lv])
+        old = para_text(b.el)
+        m = HEADING_NUM.match(old)
+        title = old[m.end():] if m else old.lstrip()
+        new = f"{number} {title.strip()}"
+        had_auto = b.el.find(W("pPr") + "/" + W("numPr")) is not None
+        if has_field(b.el):
+            rep.warn(f"标题“{norm(old)[:20]}”含域代码，未改动编号，请手动核对")
+            continue
+        if new != old or had_auto:
+            strip_leading(b.el, len(old) - len(old.lstrip()) if not m else m.end())
+            prepend_text(b.el, number + " ")
+            if norm(new) != norm(old):
+                rep.renumbered.append((old.strip()[:40], new[:40]))
+
+
+# ───────────────────────── 图表题 / 关键词 / 参考文献 ─────────────────────────
+
+CAPTION_RE = re.compile(r"^\s*(续?)(图|表)格?[\s　]*(\d+(?:[\.\-－—–]\d+)*)[\s　:：\.．、]*")
+
+
+SUBTITLE = re.compile(r"^\s*(?:论文)?副\s*标\s*题\s*[:：]\s*|^\s*(?:——|─{2}|－{2})\s*")
+CHAP = r"\d+[\.\-－—–]\d+"
+
+
+def sequential_numbers(blocks, rep):
+    """规范要求图、表、公式全文顺序编号：把“图2-1”“（2-1）”改成“图1”“（1）”，正文里的引用一起改。"""
+    caps = [b for b in blocks if b.role in ("fig_caption", "tbl_caption", "equation") and b.zone != "appendix"]
+    def label(b):
+        t = para_text(b.el)
+        m = CAPTION_RE.match(t) if b.role != "equation" else re.search(r"[（(](\d+(?:[\.\-－—–]\d+)?)[)）]\s*$", t)
+        return m, (m.group(2) if b.role != "equation" else "式") if m else None
+    found = [(b, *label(b)) for b in caps]
+    if not any(m and re.fullmatch(CHAP, m.group(m.lastindex)) for _, m, _ in found) \
+            or any(has_field(b.el) for b, m, _ in found if m and b.role != "equation"):
+        return
+    seq, new = {}, {}
+    for b, m, kind in found:
+        if not m:
+            continue
+        g = m.lastindex
+        if not (b.role != "equation" and m.group(1)):      # “续表”沿用上一个编号
+            seq[kind] = seq.get(kind, 0) + 1
+        new[(kind, m.group(g))] = str(seq.get(kind, 1))
+        replace_span(b.el, m.start(g), m.end(g), new[(kind, m.group(g))])
+    ref = re.compile(r"(图|表)[\s　]*(%s)(?![\d\.\-－])|(?<=式)([（(])(%s)(?=[)）])" % (CHAP, CHAP))
+    n = 0
+    for b in blocks:
+        if b.kind != "p" or b in caps:
+            continue
+        for m in reversed(list(ref.finditer(para_text(b.el)))):
+            key = (m.group(1), m.group(2)) if m.group(1) else ("式", m.group(4))
+            if key in new:
+                g = 2 if m.group(1) else 4
+                replace_span(b.el, m.start(g), m.end(g), new[key])
+                n += 1
+    rep.count(f"图、表、公式的分章编号改为全文顺序编号（图1、表1、（1）…），正文引用同步改了 {n} 处")
+
+
+def normalize_caption(b, rep):
+    old = para_text(b.el)
+    m = CAPTION_RE.match(old)
+    if not m:
+        return
+    if re.search(r"[\.\-－—–]", m.group(3)):
+        rep.chapter_style_captions += 1
+    if has_field(b.el):
+        # 题注编号是域（自动编号），不改文字，只在编号域后面紧贴题名时补一个空格
+        depth, seq_done = 0, False
+        instr = ""
+        for r in iter_runs(b.el):
+            fc = r.find(W("fldChar"))
+            if fc is not None:
+                kind = fc.get(W("fldCharType"))
+                depth += {"begin": 1, "end": -1}.get(kind, 0)
+                if kind == "end" and depth == 0 and "SEQ" in instr:
+                    seq_done = True
+                continue
+            it = r.find(W("instrText"))
+            if it is not None:
+                instr += it.text or ""
+                continue
+            t = r.find(W("t"))
+            if seq_done and depth == 0 and t is not None and t.text:
+                if not re.match(r"[\s　:：.．、]", t.text):
+                    t.text = " " + t.text
+                    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                    rep.count("图表题编号与题名之间统一为一个空格")
+                break
+        return
+    new_prefix = f"{m.group(1)}{m.group(2)}{m.group(3)} "
+    if old[:m.end()] != new_prefix:
+        strip_leading(b.el, m.end())
+        prepend_text(b.el, new_prefix)
+        rep.count("图表题编号与题名之间统一为一个空格")
+
+
+def rebuild_keywords(b, english, rep):
+    """关键词行：标签加粗；中文用分号分隔，英文用逗号分隔；末尾不加标点。"""
+    p = b.el
+    if has_field(p) or has_picture(p) or p.find(".//" + W("footnoteReference")) is not None:
+        return
+    old = para_text(p).strip()
+    m = re.match(r"^[【\[［〔]?\s*(key\s*-?\s*words?|关键[词字]|主题词)\s*[】\]］〕]?\s*[:：]?\s*", old, re.I)
+    if not m:
+        return
+    body = old[m.end():].strip().rstrip("。.;；,，、")
+    parts = [x.strip() for x in re.split(r"[;；,，、]" if not english else r"[;；,，]", body) if x.strip()]
+    if not english and len(parts) == 1:   # 中文关键词只用空格隔开的写法
+        parts = body.split()
+    label = "Key Words: " if english else "关键词："
+    content = (", " if english else "；").join(parts)
+    for child in list(p):
+        # 锚定在这段上的文本框（模板批注之类）保留，只重写文字
+        if child.tag != W("pPr") and not (child.tag == W("r") and any(
+                etree.QName(c).localname in ("drawing", "pict", "AlternateContent") for c in child)):
+            p.remove(child)
+    p.append(make_run(label, bold=True))
+    p.append(make_run(content))
+    if label + content != old:
+        rep.count("英文关键词行规范化（Key Words 加粗、逗号分隔、末尾无标点）" if english
+                  else "中文关键词行规范化（“关键词”加粗、分号分隔、末尾无标点）")
+    if not 3 <= len(parts) <= 5:
+        rep.warn(f"{'英文' if english else '中文'}关键词有 {len(parts)} 个，规范要求 3—5 个")
+
+
+REF_NUM = re.compile(r"^\s*(?:[\[［【]\s*\d+\s*[\]］】]|[（(]\s*\d+\s*[)）]|\d+\s*[\.、．])[\s　]*")
+
+
+def renumber_references(blocks, rep):
+    n = foreign = 0
+    for b in blocks:
+        if b.role != "ref_item":
+            continue
+        n += 1
+        old = para_text(b.el)
+        m = REF_NUM.match(old)
+        rest = old[m.end():] if m else old.lstrip()
+        if re.match(r"[A-Za-z]", rest):
+            foreign += 1
+        new_prefix = f"[{n}] "
+        pPr = b.el.find(W("pPr"))
+        auto = pPr is not None and pPr.find(W("numPr")) is not None
+        if has_field(b.el) and not auto:
+            continue
+        if auto or old[:len(old) - len(rest)] != new_prefix:
+            strip_leading(b.el, len(old) - len(rest))
+            prepend_text(b.el, new_prefix)
+            rep.count("参考文献序号统一为 [1] [2] … 连续编号")
+    rep.ref_count, rep.ref_foreign = n, foreign
+
+
+CITE_RE = re.compile(r"[\[［]\d+(?:\s*[-–~,，]\s*\d+)*[\]］]")
+
+
+def superscript_citations(p, rep):
+    """正文中的 [1]、[2-4] 引用标注改为上角标（规范：参考文献采用实引方式，用上角标标注）。"""
+    for r in list(iter_runs(p)):
+        ts = r.findall(W("t"))
+        if len(ts) != 1 or len(r) > 2 or r.find(W("rPr") + "/" + W("vertAlign")) is not None:
+            continue
+        text = ts[0].text or ""
+        pieces, pos = [], 0
+        for m in CITE_RE.finditer(text):
+            nums = [int(x) for x in re.findall(r"\d+", m.group(0))]
+            if not all(1 <= x <= rep.ref_count for x in nums):
+                continue  # 像区间 [0,1] 这种不是文献引用
+            pieces += [(text[pos:m.start()], False), (m.group(0), True)]
+            pos = m.end()
+        if not pieces:
+            continue
+        pieces.append((text[pos:], False))
+        rPr = r.find(W("rPr"))
+        anchor = r
+        for seg, sup in pieces:
+            if not seg:
+                continue
+            nr = OxmlElement("w:r")
+            if rPr is not None:
+                nr.append(copy.deepcopy(rPr))
+            if sup:
+                npr = nr.find(W("rPr"))
+                if npr is None:
+                    npr = OxmlElement("w:rPr")
+                    nr.insert(0, npr)
+                _set_child(npr, "vertAlign", RPR_ORDER, val="superscript")
+                rep.count("正文中的文献引用序号改为上角标")
+            t = OxmlElement("w:t")
+            t.text = seg
+            t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            nr.append(t)
+            anchor.addnext(nr)
+            anchor = nr
+        r.getparent().remove(r)
+
+
+# ───────────────────────── 表格：三线表 ─────────────────────────
+
+def _border(tag, val, sz=0):
+    el = OxmlElement("w:" + tag)
+    el.set(W("val"), val)
+    el.set(W("sz"), str(sz))
+    el.set(W("space"), "0")
+    el.set(W("color"), "auto")
+    return el
+
+
+def _is_code_table(tbl):
+    """一半以上的文字是等宽字体：代码块（很多代码高亮工具把代码贴成表格）。"""
+    mono = total = 0
+    for r in tbl.iter(W("r")):
+        n = len("".join(t.text or "" for t in r.findall(W("t"))).strip())
+        if not n:
+            continue
+        rf = r.find(W("rPr") + "/" + W("rFonts"))
+        total += n
+        if rf is not None and MONO_FONTS.search(" ".join(rf.attrib.values())):
+            mono += n
+    return total > 0 and mono * 2 >= total
+
+
+def format_table(tbl, S, keep_rstyles, rep):
+    """三线表：上下线 1.5 磅，表头下线 0.25 磅，无竖线；表内文字五号。"""
+    if tbl.find(".//" + W("drawing")) is not None or tbl.find(".//" + W("pict")) is not None:
+        rep.warn("有表格里含图片（可能是排版用的表格），未改成三线表，请人工确认")
+        return
+    if _is_code_table(tbl):
+        rep.count("代码块表格保持原样（不改成三线表、保留等宽字体）")
+        return
+    has_eq = tbl.find(".//" + qn("m:oMath")) is not None or any(_is_equation_object(o) for o in tbl.iter(W("object")))
+    if has_eq and len(tbl.findall(W("tr"))) <= 3:
+        rep.count("公式排版用的表格（公式居中、编号靠右）保持原样")
+        return
+    tblPr = tbl.find(W("tblPr"))
+    if tblPr is None:
+        tblPr = OxmlElement("w:tblPr")
+        tbl.insert(0, tblPr)
+    _drop(tblPr, "tblStyle", "tblLook", "tblInd", "tblBorders", "shd", "tblpPr")
+    _set_child(tblPr, "jc", TBLPR_ORDER, val="center")
+    borders = OxmlElement("w:tblBorders")
+    borders.append(_border("top", "single", 12))
+    borders.append(_border("left", "none"))
+    borders.append(_border("bottom", "single", 12))
+    borders.append(_border("right", "none"))
+    borders.append(_border("insideH", "none"))
+    borders.append(_border("insideV", "none"))
+    _insert_ordered(tblPr, borders, TBLPR_ORDER)
+
+    rows = tbl.findall(W("tr"))
+    header = 0
+    for tr in rows:
+        trPr = tr.find(W("trPr"))
+        if trPr is not None and trPr.find(W("tblHeader")) is not None:
+            header += 1
+        else:
+            break
+    if header == 0:
+        header = 1
+        for tr in rows[1:]:
+            cont = [tc for tc in tr.findall(W("tc"))
+                    if (tc.find(W("tcPr") + "/" + W("vMerge")) is not None
+                        and tc.find(W("tcPr") + "/" + W("vMerge")).get(W("val")) != "restart")]
+            if not cont:
+                break
+            header += 1
+    for ri, tr in enumerate(rows):
+        _drop(tr, "tblPrEx")
+        for tc in tr.findall(W("tc")):
+            tcPr = tc.find(W("tcPr"))
+            if tcPr is None:
+                tcPr = OxmlElement("w:tcPr")
+                tc.insert(0, tcPr)
+            _drop(tcPr, "tcBorders", "shd")
+            if ri == header - 1 and len(rows) > header:
+                tb = OxmlElement("w:tcBorders")
+                tb.append(_border("bottom", "single", 2))
+                _insert_ordered(tcPr, tb, TCPR_ORDER)
+            if tcPr.find(W("vAlign")) is None:
+                _set_child(tcPr, "vAlign", TCPR_ORDER, val="center")
+            long_text = len(norm("".join(t.text or "" for t in tc.iter(W("t"))))) > 20
+            for p in tc.findall(W("p")):
+                reset_ppr(p, S["tbl_text"], keep=() if ri < header else ("jc",))
+                if ri < len(rows) - 1 and len(rows) <= 25:   # 短表整表不跨页（长表允许跨页）
+                    set_ppr(p, "keepNext")
+                if ri >= header and long_text and p.find(W("pPr") + "/" + W("jc")) is None:
+                    set_ppr(p, "jc", val="both")
+                clean_runs(p, keep_rstyles)
+    rep.count("表格改为三线表（上下线 1.5 磅、表头线 0.25 磅、无竖线），表内文字五号")
+
+
+# ───────────────────────── 目录 ─────────────────────────
+
+def make_toc_blocks(S):
+    head = new_para(make_run("目　　录"))   # 规范：两字间距两个字符
+    reset_ppr(head, S["toc_head"])
+    field = OxmlElement("w:p")
+    reset_ppr(field, S["toc1"])
+
+    def fld(kind):
+        r = OxmlElement("w:r")
+        fc = OxmlElement("w:fldChar")
+        fc.set(W("fldCharType"), kind)
+        r.append(fc)
+        return r
+
+    instr = OxmlElement("w:r")
+    it = OxmlElement("w:instrText")
+    it.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    it.text = ' TOC \\o "1-3" \\h \\z \\u '
+    instr.append(it)
+    for r in (fld("begin"), instr, fld("separate"),
+              make_run("（目录尚未生成：在 Word 中右键此处 → 更新域 → 更新整个目录）"), fld("end")):
+        field.append(r)
+    return Block(head, "p", "toc_heading"), Block(field, "p", "toc_field")
+
+
+# ───────────────────────── 独创性声明（学校模板原文） ─────────────────────────
+
+DECLARATION = [
+    "本人郑重声明：所呈交的毕业论文是本人在导师的指导下取得的成果，论文写作严格遵循学术规范。"
+    "对本论文的研究做出重要贡献的个人和集体，均已在文中以明确方式标明。因本毕业论文引起的法律结果完全由本人承担。",
+    "本毕业论文成果归西安财经大学所有。",
+    "特此声明",
+]
+
+
+def decl_sign_lines(major="", sid=""):
+    return ("毕业论文签名：", "专　　业：" + major, "学　　号：" + sid, "日　　期：　　　年　　月　　日")
+
+
+def decl_sign_layout(p):
+    set_ppr(p, "spacing", before=0, after=0, line=480, lineRule="auto")
+    set_ppr(p, "ind", left=4400, firstLine=0, firstLineChars=0)
+
+
+# ───────────────────────── 空行规则 ─────────────────────────
+# 规范里的“上下各空一行”“图与上文留一行空格”等，用空段落实现（与学校模板做法一致）。
+
+GAP_BEFORE = {"decl_title": 3, "zh_title": 1, "zh_abs_heading": 1, "zh_keywords": 1, "en_title": 1,
+              "en_abs_heading": 1, "en_keywords": 1, "toc_heading": 0, "toc_field": 0, "h1": 0, "h2": 0,
+              "h3": 0, "figure": 1, "tbl_caption": 1, "ref_heading": 1, "appendix_heading": 0,
+              "appendix_title": 1, "ack_heading": 1}
+GAP_AFTER = {"decl_title": 2, "zh_title": 1, "zh_subtitle": 1, "zh_abs_heading": 1, "en_title": 1,
+             "en_abs_heading": 1, "toc_heading": 0, "toc_field": 0, "h1": 0, "h2": 0, "h3": 0,
+             "fig_caption": 1, "tbl": 1, "tbl_note": 1, "ref_heading": 1, "appendix_heading": 0,
+             "appendix_title": 1, "ack_heading": 1}
+GAP_ZERO = {("decl_title", "decl_title"), ("zh_title", "zh_subtitle"), ("figure", "fig_caption"),
+            ("tbl_caption", "tbl"), ("tbl_caption", "tbl_unit"), ("tbl_unit", "tbl"), ("tbl", "tbl_note")}
+
+
+def _gap(a, b):
+    ra, rb = (a.role if a else None), b.role
+    if a is not None and a.zone == "cover" and b.zone == "cover":
+        return None
+    if (ra, rb) in GAP_ZERO:
+        return 0
+    if a is not None and a.kind == "tbl" and a.zone in ("cover", "decl"):
+        ga = None
+    else:
+        ga = GAP_AFTER.get(ra)
+    gb = GAP_BEFORE.get(rb)
+    if ga is None and gb is None:
+        return None
+    return max(ga or 0, gb or 0)
+
+
+def normalize_blanks(blocks, rep):
+    out, prev, pending = [], None, []
+    changed = 0
+    for b in blocks:
+        if b.role == "blank":
+            pending.append(b)
+            continue
+        g = _gap(prev, b)
+        if g is not None:
+            while len(pending) > g:
+                x = pending.pop()
+                x.el.getparent().remove(x.el)
+                changed += 1
+            while len(pending) < g:
+                p = OxmlElement("w:p")
+                b.el.addprevious(p)
+                nb = Block(p, "p", "blank")
+                nb.zone = b.zone
+                pending.append(nb)
+                changed += 1
+        out += pending + [b]
+        pending, prev = [], b
+    out += pending
+    if changed:
+        rep.count("按规范增删标题、图表上下的空行", changed)
+    return out
+
+
+# ───────────────────────── 分节 / 页码 ─────────────────────────
+
+def _sect_xml(kind):
+    sp = OxmlElement("w:sectPr")
+    # 脚注注号 ①②③、每页重新编号。必须写在节属性里，写在文档设置里 Word 不认。
+    fp = OxmlElement("w:footnotePr")
+    nf = OxmlElement("w:numFmt")
+    nf.set(W("val"), "decimalEnclosedCircleChinese")
+    fp.append(nf)
+    nr = OxmlElement("w:numRestart")
+    nr.set(W("val"), "eachPage")
+    fp.append(nr)
+    sp.append(fp)
+    sz = OxmlElement("w:pgSz")
+    sz.set(W("w"), str(PAGE["w"]))
+    sz.set(W("h"), str(PAGE["h"]))
+    sp.append(sz)
+    mar = OxmlElement("w:pgMar")
+    for k in ("top", "right", "bottom", "left", "header", "footer"):
+        mar.set(W(k), str(PAGE[k]))
+    mar.set(W("gutter"), "0")
+    sp.append(mar)
+    if kind != "none":
+        pn = OxmlElement("w:pgNumType")
+        pn.set(W("fmt"), "upperRoman" if kind == "roman" else "decimal")
+        pn.set(W("start"), "1")
+        sp.append(pn)
+    cols = OxmlElement("w:cols")
+    cols.set(W("space"), "425")
+    sp.append(cols)
+    grid = OxmlElement("w:docGrid")   # 不设网格类型：行距完全由段落的“固定值/倍数”决定
+    grid.set(W("linePitch"), "312")
+    sp.append(grid)
+    return sp
+
+
+def _page_field_runs():
+    def fld(kind):
+        r = OxmlElement("w:r")
+        fc = OxmlElement("w:fldChar")
+        fc.set(W("fldCharType"), kind)
+        r.append(fc)
+        return r
+    instr = OxmlElement("w:r")
+    it = OxmlElement("w:instrText")
+    it.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    it.text = " PAGE "
+    instr.append(it)
+    return [fld("begin"), instr, fld("separate"), make_run("1"), fld("end")]
+
+
+def _first_blank_before(blocks, i):
+    """返回 i 之前紧挨着的连续空行中最靠前的一个的下标（没有就是 i 自己）。"""
+    j = i
+    while j > 0 and blocks[j - 1].role == "blank" and blocks[j - 1].zone != "cover":
+        j -= 1
+    return j
+
+
+def _set_page_break_before(block):
+    el = block.el
+    if block.kind == "tbl":
+        el = el.find(".//" + W("p"))
+        if el is None:
+            return
+    set_ppr(el, "pageBreakBefore")
+
+
+ZONE_GROUP = {"cover": 0, "decl": 0, "zh_abs": 1, "en_abs": 1, "toc": 2, "body": 3, "refs": 3, "appendix": 3,
+              "ack": 3}
+GROUP_KIND = {0: "none", 1: "roman", 2: "arabic", 3: "arabic"}
+
+
+def layout_sections(doc, blocks, S, rep):
+    body = doc.element.body
+    # 1) 每个页码分组的第一个内容块
+    starts, seen = [], set()
+    for i, b in enumerate(blocks):
+        if b.role == "blank":
+            continue
+        g = ZONE_GROUP[b.zone]
+        if g not in seen:
+            seen.add(g)
+            starts.append((i, g))
+    # 2) 需要另起一页的块：声明、英文摘要、参考文献、附录、致谢，以及用户原有的分页
+    once, en_done, prev_role = set(), False, None
+    for b in blocks:
+        if b.role == "blank":
+            continue
+        last, prev_role = prev_role, b.role
+        if b.role in ("decl_title", "ref_heading", "ack_heading"):
+            if b.role not in once:
+                once.add(b.role)
+                b.brk = True
+        elif b.role == "appendix_heading":
+            # 规范：附录另起一页；多个较短的附录可接排——前一个附录只有标题、没有内容时不分页
+            b.brk = last not in ("appendix_heading", "appendix_title")
+        elif b.role == "appendix_title" and last == "appendix_heading":
+            b.brk = False   # 附录题名紧跟“附录X”（从“附录X 标题”拆出来的段落可能带着原段的分页）
+        elif b.zone == "en_abs" and not en_done:
+            en_done = b.brk = True
+    section_starts = {i for i, _ in starts}
+    first_content = next((i for i, b in enumerate(blocks) if b.role != "blank"), None)
+    for i, b in enumerate(blocks):
+        if not b.brk or i in section_starts or i == first_content:
+            continue
+        _set_page_break_before(blocks[_first_blank_before(blocks, i)] if b.zone != "cover" else b)
+
+    # 3) 分节符：放在上一节最后一个段落里
+    kinds = []
+    for n, (i, g) in enumerate(starts):
+        kinds.append(GROUP_KIND[g])
+        if n == 0:
+            continue
+        j = _first_blank_before(blocks, i)
+        prev = blocks[j - 1] if j > 0 else None
+        if prev is None:
+            continue
+        if prev.kind == "p" and prev.role != "toc_field":
+            holder = prev.el
+        else:
+            holder = OxmlElement("w:p")
+            blocks[j].el.addprevious(holder)
+        pPr = holder.find(W("pPr"))
+        if pPr is None:
+            pPr = OxmlElement("w:pPr")
+            holder.insert(0, pPr)
+        _insert_ordered(pPr, _sect_xml(GROUP_KIND[starts[n - 1][1]]), PPR_ORDER)
+    last_g = starts[-1][1] if starts else 3
+    final = body.find(W("sectPr"))
+    if final is not None:
+        body.remove(final)
+    body.append(_sect_xml(GROUP_KIND[last_g]))
+    if not kinds:
+        kinds = ["arabic"]
+
+    # 4) 页眉页脚：无页眉；页码在页脚居中
+    for sec, kind in zip(doc.sections, kinds):
+        ftr = sec.footer
+        ftr.is_linked_to_previous = False
+        paras = ftr.paragraphs
+        for extra in paras[1:]:
+            extra._p.getparent().remove(extra._p)
+        for tbl in ftr.tables:
+            tbl._tbl.getparent().remove(tbl._tbl)
+        p = paras[0]._p if paras else ftr.add_paragraph()._p
+        for child in list(p):
+            if child.tag != W("pPr"):
+                p.remove(child)
+        reset_ppr(p, S["footer"])
+        if kind != "none":
+            for r in _page_field_runs():
+                p.append(r)
+    rep.count("页面统一为 A4 纵向，页边距上下 2.54cm / 左 3cm / 右 2.2cm")
+    rep.count("重设分节与页码：封面、声明无页码；摘要用罗马数字；目录独立编页；正文从 1 起，页脚居中，无页眉")
+
+
+def _text_before_break(p):
+    for r in iter_runs(p):
+        for c in r:
+            if c.tag == W("br") and c.get(W("type")) == "page":
+                return False
+            if c.tag == W("t") and norm(c.text):
+                return True
+    return False
+
+
+def strip_sections_and_breaks(doc, blocks):
+    """去掉原有分节符和手动分页符，把“此处另起一页”的意图记到后面第一个内容块上（brk）。"""
+    pending = False
+    old_rids = []
+    for b in blocks:
+        if b.kind != "p":
+            if pending and b.kind == "tbl":
+                b.brk, pending = True, False
+            continue
+        p = b.el
+        # 空段，以及只锚着文本框（模板批注）的空段：分页意图交给后面第一个真正的内容块
+        blank = b.role == "blank" or b.role == "other" and not para_text(p).strip() and not has_picture(p)
+        if pending and not blank:
+            b.brk, pending = True, False
+        pPr = p.find(W("pPr"))
+        if pPr is not None:
+            sect = pPr.find(W("sectPr"))
+            if sect is not None:
+                t = sect.find(W("type"))
+                if t is None or t.get(W("val")) != "continuous":
+                    pending = True
+                old_rids += [ref.get(qn("r:id")) for ref in sect if ref.tag in (W("headerReference"), W("footerReference"))]
+                pPr.remove(sect)
+            if b.zone != "cover":
+                pbb = pPr.find(W("pageBreakBefore"))
+                if pbb is not None and pbb.get(W("val")) not in ("0", "false"):
+                    if blank:
+                        pending = True
+                    else:
+                        b.brk = True
+        if b.zone != "cover":
+            brs = page_breaks(p)
+            if brs:
+                text_before = _text_before_break(p)
+                for br in brs:
+                    br.getparent().remove(br)
+                if blank or text_before:
+                    pending = True
+                else:
+                    b.brk = True
+    final = doc.element.body.find(W("sectPr"))
+    if final is not None:
+        old_rids += [ref.get(qn("r:id")) for ref in final if ref.tag in (W("headerReference"), W("footerReference"))]
+        for ref in list(final):
+            if ref.tag in (W("headerReference"), W("footerReference")):
+                final.remove(ref)
+    for rid in set(old_rids) - {None}:
+        try:
+            doc.part.drop_rel(rid)
+        except KeyError:
+            pass
+
+
+# ───────────────────────── 脚注 / 设置 ─────────────────────────
+
+FOOTNOTE_CT = "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"
+
+
+def _footnotes_part(doc, create=False):
+    for rel in doc.part.rels.values():
+        if rel.reltype == RT.FOOTNOTES:
+            return rel.target_part
+    if not create:
+        return None
+    xml = ('<w:footnotes %s>'
+           '<w:footnote w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>'
+           '<w:r><w:separator/></w:r></w:p></w:footnote>'
+           '<w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>'
+           '<w:r><w:continuationSeparator/></w:r></w:p></w:footnote>'
+           '</w:footnotes>') % nsdecls("w")
+    part = Part(PackURI("/word/footnotes.xml"), FOOTNOTE_CT, xml.encode("utf-8"), doc.part.package)
+    doc.part.relate_to(part, RT.FOOTNOTES)
+    return part
+
+
+def add_footnote(doc, p, text):
+    """在段落 p 末尾插入一个脚注引用，并写入脚注内容（build 用）。"""
+    part = _footnotes_part(doc, create=True)
+    root = etree.fromstring(part.blob)
+    fid = max([int(f.get(W("id"))) for f in root.findall(W("footnote"))] + [0]) + 1
+    fn = parse_xml(
+        '<w:footnote %s w:id="%d"><w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteRef/></w:r>'
+        '<w:r><w:t xml:space="preserve"> </w:t></w:r></w:p></w:footnote>' % (nsdecls("w"), fid))
+    fn.find(W("p")).append(make_run(text))
+    root.append(fn)
+    part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    r = OxmlElement("w:r")
+    rPr = OxmlElement("w:rPr")
+    va = OxmlElement("w:vertAlign")
+    va.set(W("val"), "superscript")
+    rPr.append(va)
+    r.append(rPr)
+    ref = OxmlElement("w:footnoteReference")
+    ref.set(W("id"), str(fid))
+    r.append(ref)
+    p.append(r)
+
+
+def format_footnotes(doc, S, keep_rstyles, rep):
+    """脚注：小五宋体，注号 ①②③，每页重新编号。"""
+    part = _footnotes_part(doc)
+    if part is None:
+        return
+    root = etree.fromstring(part.blob)
+    n = 0
+    for fn in root.findall(W("footnote")):
+        if fn.get(W("type")) in ("separator", "continuationSeparator", "continuationNotice"):
+            continue
+        n += 1
+        for p in fn.findall(W("p")):
+            reset_ppr(p, S["footnote"])
+            clean_runs(p, keep_rstyles)
+    if not n:
+        return
+    part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    rep.count("脚注统一为小五宋体，注号 ①②③（每页重新编号）", n)
+
+
+def clean_settings(doc):
+    settings = doc.settings.element
+    _drop(settings, "evenAndOddHeaders", "mirrorMargins", "gutterAtTop", "bookFoldPrinting", "updateFields")
+
+
+def set_update_fields(doc, on=True):
+    settings = doc.settings.element
+    _drop(settings, "updateFields")
+    if on:
+        el = OxmlElement("w:updateFields")
+        el.set(W("val"), "true")
+        settings.insert(0, el)
+
+
+# ───────────────────────── 报告 ─────────────────────────
+
+class Report:
+    def __init__(self):
+        self.changes = {}
+        self.warnings = []
+        self.renumbered = []
+        self.chapter_style_captions = 0
+        self.ref_count = self.ref_foreign = 0
+        self.parts = {}
+
+    def count(self, what, n=1):
+        self.changes[what] = self.changes.get(what, 0) + n
+
+    def warn(self, msg):
+        if msg not in self.warnings:
+            self.warnings.append(msg)
+
+    def to_markdown(self, title="格式处理报告"):
+        out = [f"# {title}", "", "依据：《西安财经大学本科毕业论文（设计）撰写规范》", "", "## 论文结构", ""]
+        for name, ok in self.parts.items():
+            mark = "✅" if ok else ("➖ 未包含" if "可选" in name else "❌ 缺少")
+            out.append(f"- {mark} {name}")
+        out += ["", "## 已自动处理", ""]
+        for what, n in self.changes.items():
+            out.append(f"- {what}" + (f"（{n} 处）" if n > 1 else ""))
+        if self.renumbered:
+            out += ["", "## 标题编号调整", "", "| 原标题 | 调整后 |", "| --- | --- |"]
+            out += [f"| {a} | {b} |" for a, b in self.renumbered]
+        out += ["", "## 需要人工确认", ""]
+        out += [f"- {w}" for w in self.warnings] or ["- 无"]
+        return "\n".join(out) + "\n"
+
+
+def content_checks(blocks, rep):
+    """规范里对内容本身的要求（字数、数量），只提示不修改。"""
+    def chars(pred):
+        return sum(len(norm(b.text)) for b in blocks if b.kind == "p" and pred(b))
+
+    present = {b.role for b in blocks} | {"zone:" + b.zone for b in blocks}
+    rep.parts = {
+        "封面": any(b.zone == "cover" and b.role != "blank" for b in blocks),
+        "独创性及知识产权声明": "decl_title" in present,
+        "中文摘要及关键词": "zh_abs_heading" in present,
+        "英文摘要及关键词": "en_abs_heading" in present,
+        "目录（自动生成）": "toc_field" in present,
+        "正文": "zone:body" in present,
+        "参考文献": "ref_heading" in present,
+        "附录（可选）": "appendix_heading" in present,
+        "致谢": "ack_heading" in present,
+    }
+    if "zh_abs_heading" in present and "zh_keywords" not in present:
+        rep.warn("没有识别到中文关键词行（应以“关键词：”开头，位于摘要内容下空一行）")
+    if "en_abs_heading" in present and "en_keywords" not in present:
+        rep.warn("没有识别到英文关键词行（应以“Key Words:”开头）")
+    for b in blocks:
+        if b.role == "zh_title" and len(norm(b.text)) > 24:
+            rep.warn(f"论文题目 {len(norm(b.text))} 字，规范建议不超过 24 个汉字")
+    n = chars(lambda b: b.zone == "zh_abs" and b.role == "body")
+    if n and not 200 <= n <= 400:
+        rep.warn(f"中文摘要约 {n} 字，规范要求 300 字左右")
+    n = chars(lambda b: b.zone == "body" and b.role in ("body", "h1", "h2", "h3"))
+    if n and n < 8000:
+        rep.warn(f"正文约 {n} 字，规范要求一般不少于 8000 字")
+    n = chars(lambda b: b.zone == "ack" and b.role == "body")
+    if n > 500:
+        rep.warn(f"致谢约 {n} 字，规范要求一般不超过 500 字")
+    if "ref_heading" in present:
+        if rep.ref_count < 10:
+            rep.warn(f"参考文献 {rep.ref_count} 篇，规范要求一般不少于 10 篇")
+        if rep.ref_foreign < 2:
+            rep.warn(f"外文参考文献 {rep.ref_foreign} 篇，规范要求不少于 2 篇")
+    if rep.chapter_style_captions:
+        rep.warn(f"有 {rep.chapter_style_captions} 个图/表题用了分章编号（如 图2-1），规范要求全文顺序编号（图1、图2…）；"
+                 "改编号需同步改正文里的引用，未自动处理")
+    order = [b.zone for b in blocks if b.role in ("ref_heading", "appendix_heading", "ack_heading")]
+    want = [z for z in ("refs", "appendix", "ack") if z in order]
+    dedup = [z for i, z in enumerate(order) if z not in order[:i]]
+    if dedup != want:
+        rep.warn("后置部分顺序应为：参考文献 → 附录 → 致谢，当前顺序不符，未自动调整")
+    if any(b.role == "equation" and "\t" not in para_text(b.el) for b in blocks):
+        rep.warn("有公式只做了居中（没认出行末编号）：编号（1）（2）…应靠右，请人工核对")
+    cjk_punct = sum(len(re.findall(r"[，。；：（）“”、！？]", b.text)) for b in blocks
+                    if b.zone == "en_abs" and b.role in ("body", "en_title", "en_keywords"))
+    if cjk_punct:
+        rep.warn(f"英文摘要里有 {cjk_punct} 个中文标点，规范要求英文摘要的标点用英文形式")
+    seq_like = [norm(b.text)[:12] for b in blocks if b.zone == "body" and b.role == "body"
+                and re.match(r"^\s*(?:[①-⑳]|[\[［]\d+[\]］])", b.text)]
+    if seq_like:
+        rep.warn(f"有 {len(seq_like)} 个正文段落用 [1] 或 ① 当序号（如“{seq_like[0]}…”），规范要求避免，"
+                 "以免与参考文献序号、注释号混淆，可改用 1）、（1）等")
+
+
+# ───────────────────────── 结构性提醒 / 域 ─────────────────────────
+
+def structure_warnings(doc, blocks, rep):
+    body = doc.element.body
+    for sp in body.iter(W("sectPr")):
+        sz = sp.find(W("pgSz"))
+        if sz is not None and (sz.get(W("orient")) == "landscape"
+                               or int(sz.get(W("w"), 0) or 0) > int(sz.get(W("h"), 0) or 0)):
+            rep.warn("原文有横向页（多半是为了放宽表格）。规范要求纵向排版，已统一为纵向；"
+                     "请检查宽表格是否超出版心，必要时缩小字号或调整列宽")
+            break
+    if any(True for _ in body.iter(W("ins"), W("del"), W("moveFrom"), W("moveTo"))):
+        rep.warn("文档里有未处理的修订痕迹，请先在 Word 中“审阅 → 接受/拒绝所有修订”再定稿")
+    boxes = sum(1 for b in blocks if b.zone != "cover" and b.el.find(".//" + W("txbxContent")) is not None)
+    if boxes:
+        rep.warn(f"正文部分有 {boxes} 处浮动文本框（常见于模板里的格式说明框），格式未改动，定稿前请确认是否删除")
+    for rel in doc.part.rels.values():
+        if rel.reltype.endswith("/endnotes"):
+            root = etree.fromstring(rel.target_part.blob)
+            if any(int(e.get(W("id"), 0)) > 0 for e in root.findall(W("endnote"))):
+                rep.warn("文档使用了尾注。规范要求注释采用脚注（页下注），请改为脚注")
+
+
+# 依赖标题“自动编号”的域：标题编号改成普通文字后，这些域一更新就会出错
+_UNLINK = re.compile(r"^\s*(STYLEREF\b|REF\b.*\\[rnw]\b)", re.I)
+
+
+def unlink_fields(doc, rep):
+    """把 STYLEREF（如“图2-1”里的章号）和引用段落编号的 REF \\r 转成当前显示的文字。SEQ 等其余域保留。"""
+    n = 0
+    for p in doc.element.body.iter(W("p")):
+        for fs in list(p.iter(W("fldSimple"))):
+            if _UNLINK.match(fs.get(W("instr"), "")):
+                for child in list(fs):
+                    fs.addprevious(child)
+                fs.getparent().remove(fs)
+                n += 1
+        stack = []   # 每个域：[begin 所在 run, 指令 run 列表, separate run, 指令文本, 是否已到结果部分]
+        for r in list(iter_runs(p)):
+            fc = r.find(W("fldChar"))
+            if fc is not None:
+                kind = fc.get(W("fldCharType"))
+                if kind == "begin":
+                    stack.append({"runs": [r], "instr": "", "result": False})
+                elif kind == "separate" and stack:
+                    stack[-1]["runs"].append(r)
+                    stack[-1]["result"] = True
+                elif kind == "end" and stack:
+                    f = stack.pop()
+                    if _UNLINK.match(f["instr"]):
+                        for x in f["runs"] + [r]:
+                            if x.getparent() is not None:
+                                x.getparent().remove(x)
+                        n += 1
+                    elif re.match(r"^\s*(REF|PAGEREF|NOTEREF)\b", f["instr"], re.I) and "\\*" not in f["instr"]:
+                        # 没有格式开关时，Word 更新域会把书签源的字体字号带过来（如代码表里的小字）
+                        it = [x.find(W("instrText")) for x in f["runs"] if x.find(W("instrText")) is not None]
+                        if it:
+                            it[-1].text = (it[-1].text or "").rstrip() + " \\* MERGEFORMAT "
+                    if stack and not _UNLINK.match(f["instr"]):   # 嵌套在外层域的指令部分里
+                        stack[-1]["runs"].extend(f["runs"] + [r]) if not stack[-1]["result"] else None
+                continue
+            if stack and not stack[-1]["result"]:
+                it = r.find(W("instrText"))
+                if it is not None:
+                    stack[-1]["instr"] += it.text or ""
+                    stack[-1]["runs"].append(r)
+    if n:
+        rep.count("题注、交叉引用里依赖标题自动编号的域（STYLEREF / REF \\r）转为固定文字，避免更新后出错", n)
+
+
+# ───────────────────────── 固化“保持原样”的内容 ─────────────────────────
+
+_THEME_PAIRS = [("ascii", "asciiTheme"), ("hAnsi", "hAnsiTheme"), ("eastAsia", "eastAsiaTheme"), ("cs", "cstheme")]
+
+
+def _merge_attrs(levels, tag):
+    """levels: 从低优先级到高优先级的一组 pPr/rPr；合并其中 w:tag 的属性。没有任何一级定义则返回 None。"""
+    out, found = {}, False
+    for el in levels:
+        c = el.find(W(tag)) if el is not None else None
+        if c is None:
+            continue
+        found = True
+        if tag == "rFonts":   # 高优先级的显式字体要压过低优先级的主题字体，反之亦然
+            for a, b in _THEME_PAIRS:
+                if c.get(W(a)) is not None:
+                    out.pop(W(b), None)
+                if c.get(W(b)) is not None:
+                    out.pop(W(a), None)
+        out.update(c.attrib)
+    return out if found else None
+
+
+def freeze_originals(doc, blocks):
+    """封面等“保持原样”的段落，很多格式其实是从 Normal 样式继承来的。
+    接下来 Normal 会被改成小四宋体、固定值 20 磅，所以先把它们当前的实际行距、缩进、对齐、
+    字体字号写成直接格式，否则封面上的大字会被固定行距压扁、叠在一起。"""
+    styles_el = doc.styles.element
+    by_id = {st.get(W("styleId")): st for st in styles_el.findall(W("style"))}
+    default = next((sid for sid, st in by_id.items()
+                    if st.get(W("type")) == "paragraph" and st.get(W("default")) in ("1", "true")), None)
+    dd = styles_el.find(W("docDefaults"))
+    dd_p = dd.find(W("pPrDefault") + "/" + W("pPr")) if dd is not None else None
+    dd_r = dd.find(W("rPrDefault") + "/" + W("rPr")) if dd is not None else None
+
+    def chain(sid):
+        out, seen = [], set()
+        while sid in by_id and sid not in seen:
+            seen.add(sid)
+            out.append(by_id[sid])
+            based = by_id[sid].find(W("basedOn"))
+            sid = based.get(W("val")) if based is not None else None
+        return out[::-1]
+
+    def freeze_p(p):
+        pPr = p.find(W("pPr"))
+        ps = pPr.find(W("pStyle")) if pPr is not None else None
+        sts = chain(ps.get(W("val")) if ps is not None else default)
+        for tag in ("spacing", "ind", "jc"):
+            attrs = _merge_attrs([dd_p] + [s.find(W("pPr")) for s in sts] + [pPr], tag)
+            if attrs:
+                el = set_ppr(p, tag)
+                for k, v in attrs.items():
+                    el.set(k, v)
+        base = [dd_r] + [s.find(W("rPr")) for s in sts]
+        for r in iter_runs(p):
+            rPr = r.find(W("rPr"))
+            for tag in ("rFonts", "b", "bCs", "i", "color", "sz", "szCs"):
+                attrs = _merge_attrs(base + [rPr], tag)
+                if attrs is None:
+                    continue
+                if rPr is None:
+                    rPr = OxmlElement("w:rPr")
+                    r.insert(0, rPr)
+                el = _set_child(rPr, tag, RPR_ORDER)
+                for k, v in attrs.items():
+                    el.set(k, v)
+
+    for b in blocks:
+        if b.kind == "p" and b.role in ("cover", "cover_title", "cover_info", "other", "decl_sign"):
+            freeze_p(b.el)
+        elif b.kind == "other" or (b.kind == "tbl" and b.zone in ("cover", "decl")):
+            for p in b.el.iter(W("p")):
+                freeze_p(p)
+
+
+def _drop_outline(doc, p):
+    """原样保留的段落不进目录：它若用着标题样式（或带大纲级别），换成默认段落样式。
+    外观已由 freeze_originals 写成直接格式，换样式不影响显示。"""
+    by_id = {st.get(W("styleId")): st for st in doc.styles.element.findall(W("style"))}
+    ps = p.find(W("pPr") + "/" + W("pStyle"))
+    sid, seen, lvl = (ps.get(W("val")) if ps is not None else None), set(), None
+    while sid in by_id and sid not in seen and lvl is None:
+        seen.add(sid)
+        ol = by_id[sid].find(W("pPr") + "/" + W("outlineLvl"))
+        lvl = int(ol.get(W("val"))) if ol is not None else None
+        nm = by_id[sid].find(W("name"))
+        if lvl is None and nm is not None and re.match(r"heading \d", nm.get(W("val"), ""), re.I):
+            lvl = 0
+        based = by_id[sid].find(W("basedOn"))
+        sid = based.get(W("val")) if based is not None else None
+    if lvl is not None and lvl < 9 and ps is not None:
+        ps.getparent().remove(ps)
+    direct = p.find(W("pPr") + "/" + W("outlineLvl"))
+    if lvl is not None and lvl < 9 or direct is not None and direct.get(W("val")) != "9":
+        set_ppr(p, "outlineLvl", val=9)
+
+
+# ───────────────────────── 主流程 ─────────────────────────
+
+def format_document(doc, blocks, rep, renumber=True):
+    """对已标好 role 的 blocks 套用全部格式。返回处理后的 blocks。"""
+    compute_zones(blocks)
+    structure_warnings(doc, blocks, rep)   # 必须在去掉分节符之前（要看原来的横向页）
+    freeze_originals(doc, blocks)      # 必须在改样式之前
+    S = ensure_styles(doc)
+    keep_rs = _keep_rstyles(doc)
+    strip_sections_and_breaks(doc, blocks)
+    unlink_fields(doc, rep)
+
+    # 旧目录删掉，稍后在正文前重新生成
+    kept, boxes, toc_at = [], 0, None
+    for b in blocks:
+        if b.role in ("toc", "toc_heading", "toc_field"):
+            if toc_at is None:
+                toc_at = len(kept)
+            boxes += len([x for x in b.el.iter(W("txbxContent"))
+                          if not any(a.tag == W("txbxContent") or etree.QName(a).localname == "Fallback"
+                                     for a in x.iterancestors())])
+            b.el.getparent().remove(b.el)
+        else:
+            kept.append(b)
+    blocks = kept
+    if boxes:
+        rep.warn(f"旧目录里锚定着 {boxes} 个文本框（多为模板上的批注说明），随旧目录一起删除了；如需保留请从原稿复制")
+    first_body = next((i for i, b in enumerate(blocks) if b.zone == "body" and b.role != "blank"), None)
+    if first_body is not None and toc_at is not None and toc_at < first_body:
+        first_body = toc_at   # 放回旧目录的位置（目录区里留下的批注框等跟着目录走）
+    if first_body is not None:
+        head, field = make_toc_blocks(S)
+        blocks[first_body].el.addprevious(head.el)
+        blocks[first_body].el.addprevious(field.el)
+        blocks[first_body:first_body] = [head, field]
+        rep.count("目录改为 Word 自动目录（含一至三级标题、参考文献、附录、致谢）")
+    else:
+        rep.warn("没有识别到正文一级标题，未生成目录")
+    compute_zones(blocks)
+
+    if renumber:
+        renumber_headings(blocks, rep)
+    renumber_references(blocks, rep)
+    sequential_numbers(blocks, rep)
+    blocks = normalize_blanks(blocks, rep)
+
+    # 规范：“摘要”“致谢”字间空一格（一个汉字宽，即一个全角空格）
+    fixed_text = {"zh_abs_heading": "摘　要", "en_abs_heading": "Abstract", "ref_heading": "参考文献",
+                  "ack_heading": "致　谢"}
+    style_of = {"h1": "h1", "h2": "h2", "h3": "h3", "zh_title": "title", "en_title": "title", "app_sub": "app_sub",
+                "zh_subtitle": "subtitle", "zh_abs_heading": "front", "en_abs_heading": "front",
+                "zh_keywords": "plain", "en_keywords": "plain", "fig_caption": "caption",
+                "tbl_caption": "caption", "tbl_note": "tbl_note", "tbl_unit": "tbl_note", "ref_heading": "back",
+                "ack_heading": "back", "appendix_heading": "appendix", "appendix_title": "app_title",
+                "ref_item": "ref", "decl_title": "decl", "decl_body": "body", "body": "body",
+                "figure": "figure", "equation": "equation", "blank": "normal"}
+    label = {"body": "正文段落统一为小四宋体（西文 Times New Roman）、固定值 20 磅、首行缩进 2 字符、两端对齐",
+             "h1": "一级标题：小三黑体、左顶格、2.5 倍行距", "h2": "二级标题：四号黑体、左顶格、2 倍行距",
+             "h3": "三级标题：小四宋体加粗、左顶格、1.5 倍行距",
+             "fig_caption": "图题：五号黑体居中，位于图下方", "tbl_caption": "表题：五号黑体居中，位于表上方",
+             "ref_item": "参考文献条目：五号宋体（西文 Times New Roman）",
+             "figure": "图片段落居中、单倍行距（避免固定行距把图片裁掉）"}
+
+    for b in blocks:
+        role = b.role
+        if b.kind == "tbl":
+            if b.zone not in ("cover", "decl"):
+                format_table(b.el, S, keep_rs, rep)
+            continue
+        if b.kind == "p" and role == "other" and b.zone not in ("cover", "decl") and para_text(b.el).strip():
+            _drop_outline(doc, b.el)
+        if b.kind == "p" and role == "cover" and SUBTITLE.match(para_text(b.el)):
+            strip_leading(b.el, SUBTITLE.match(para_text(b.el)).end())
+            prepend_text(b.el, "——")
+            force_font(b.el, HEI, HEI, 14, bold=False)
+            rep.count("封面副标题：四号黑体，前加破折号")
+            continue
+        if b.kind != "p" or role in ("cover", "other", "toc_heading", "toc_field"):
+            continue
+        p = b.el
+        if role == "blank":
+            if b.zone != "cover":
+                reset_ppr(p, S["normal"])
+                for child in list(p):
+                    if child.tag == W("r"):
+                        p.remove(child)
+            continue
+        if role == "cover_title":
+            force_font(p, HEI, HEI, 16, bold=True)
+            rep.count("封面论文题目：三号黑体加粗")
+            continue
+        if role == "cover_info":
+            force_font(p, SONG, SONG, 16, bold=False)
+            rep.count("封面姓名、学号、专业、班级、指导教师：三号宋体")
+            continue
+        if role == "decl_sign":
+            force_font(p, SONG, TNR, 12)
+            continue
+        if role not in style_of:
+            continue
+        if role in fixed_text and not has_field(p):
+            if para_text(p) != fixed_text[role]:
+                set_para_text(p, fixed_text[role])
+        if role in ("fig_caption", "tbl_caption"):
+            normalize_caption(b, rep)
+        if role == "zh_subtitle":
+            t = para_text(p).lstrip()
+            if not t.startswith("—"):
+                prepend_text(p, "——")
+        if role in ("zh_keywords", "en_keywords"):
+            rebuild_keywords(b, role == "en_keywords", rep)
+
+        keep = ()
+        if role == "body":
+            keep = ("numPr",)
+        elif role == "equation" and "\t" in para_text(p):
+            keep = ("tabs", "jc")
+        elif role == "equation" and tab_equation(p):
+            rep.count("文字公式：居中、编号（n）靠右")
+        reset_ppr(p, S[style_of[role]], keep=keep)
+        if role == "tbl_caption":
+            set_ppr(p, "keepNext")   # 表题与表不分页
+        if role == "equation" and "\t" not in para_text(p):
+            set_ppr(p, "jc", val="center")
+        if role == "tbl_unit":
+            set_ppr(p, "jc", val="right")
+        clean_runs(p, keep_rs, bold="keep" if role in ("body", "ref_item", "equation", "figure", "zh_keywords",
+                                                       "en_keywords", "tbl_note", "tbl_unit") else "drop")
+        if role == "body" and b.zone in ("body", "appendix"):
+            superscript_citations(p, rep)
+        if role == "body" and has_tall_math(p):
+            # 固定值 20 磅会把分式、求和号等高公式裁掉，改成“最小值 20 磅”：普通行仍是 20 磅
+            set_ppr(p, "spacing", before=0, after=0, line=400, lineRule="atLeast")
+            rep.count("含分式等高公式的段落行距改为“最小值 20 磅”，避免公式被裁切")
+        if role in label:
+            rep.count(label[role])
+
+    format_footnotes(doc, S, keep_rs, rep)
+    layout_sections(doc, blocks, S, rep)
+    clean_settings(doc)
+    content_checks(blocks, rep)
+    return blocks
