@@ -100,7 +100,7 @@ def _mono_ratio(p):
             continue
         total += n
         rf = r.find(W("rPr") + "/" + W("rFonts"))
-        if rf is not None and xf.MONO_FONTS.search(" ".join(rf.attrib.values())):
+        if rf is not None and xf.MONO_FONTS.search(xf.latin_fonts(rf)):
             mono += n
     return mono / total if total else 0
 

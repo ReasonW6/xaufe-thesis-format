@@ -282,10 +282,31 @@ def parse(blocks):
     return meta, ""
 
 
+def add(doc, blocks, k, rep):
+    """原稿没有封面（最前面只有空段落）时按模板补一个：题目、副标题取自中文摘要页，其余留给本人填写。"""
+    text = lambda role: next((xf.para_text(b.el).strip() for b in blocks if b.role == role), "")
+    meta = {"title": text("zh_title"), "subtitle": text("zh_subtitle").lstrip("—").strip()}
+    anchor = blocks[k].el if k < len(blocks) else doc.element.body.find(W("sectPr"))
+    new = []
+    for el, kind, role in build(doc, meta):
+        anchor.addprevious(el)
+        nb = xf.Block(el, kind, role)
+        nb.zone = "cover"
+        new.append(nb)
+    for b in blocks[:k]:   # 原来最前面的空段落
+        b.el.getparent().remove(b.el)
+    rep.warn(f"原稿没有封面，已按学校 2027 届《论文封皮模板》补上（题目取自中文摘要页）："
+             f"封面上的“{'、'.join(missing_fields(meta))}”请补上")
+    return new + blocks[k:]
+
+
 def replace(doc, blocks, rep):
     """修正时把旧封面换成模板版式：内容照搬，读不准就保留原封面并提醒。返回新的 blocks。"""
     k = next((i for i, b in enumerate(blocks) if b.zone != "cover"), len(blocks))
     old = blocks[:k]
+    if blocks and not any(b.kind != "p" or xf.para_text(b.el).strip() or b.el.find(".//" + W("drawing")) is not None
+                          for b in old):
+        return add(doc, blocks, k, rep)
     if not any(b.role in ("cover_title", "cover_info") or b.kind == "tbl" for b in old):
         return blocks
     meta, why = parse(old)

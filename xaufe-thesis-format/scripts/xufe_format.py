@@ -9,6 +9,7 @@ fix_thesis.py（修正已有论文）与 build_thesis.py（从内容生成论文
 """
 import copy
 import re
+import unicodedata
 
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.opc.packuri import PackURI
@@ -222,7 +223,7 @@ def is_equation_table(tbl):
 def equation_table(math_para, label, style_id):
     """独立公式：无边框三栏表格，中栏是 Word 公式（显示模式、居中），右栏是编号（n）。
     比“制表位 + 行内公式”好：公式独占一个段落，Word / WPS / LibreOffice 都按显示模式排（分式、求和号不缩小）。"""
-    side = 1100
+    side = max(1100, text_width(label, 12) + 120)   # 编号栏放得下“（附录1-12）”，两侧等宽让公式居中
     widths = (side, TEXT_WIDTH - 2 * side, side)
     tbl = OxmlElement("w:tbl")
     tblPr = OxmlElement("w:tblPr")
@@ -646,6 +647,8 @@ STYLE_DEFS = {
                  dict(east=SONG, latin=TNR, size=12, bold=True)),
     "ref":      ("参考文献条目", "XufeReference", dict(jc="left", **EXACT20), dict(size=10.5)),
     "decl":     ("声明标题", "XufeDeclTitle", dict(jc="center", line=360), dict(east=SONG, latin=TNR, size=22, bold=True)),
+    # 声明正文：规范只要求小四宋体（“具体样式见模版”），行距照 2027 届封皮模板用 1.4 倍
+    "decl_body": ("声明正文", "XufeDeclBody", dict(jc="both", first_chars=200, line=336), {}),
     "footnote": ("footnote text", "FootnoteText", dict(jc="left", first_chars=200, snap=False, **SINGLE), dict(size=9)),
     "footer":   ("footer", "Footer", dict(jc="center", snap=False, **SINGLE), dict(size=9)),
     "header":   ("header", "Header", dict(jc="center", snap=False, **SINGLE), dict(size=9)),
@@ -772,6 +775,11 @@ MONO_FONTS = re.compile(r"consolas|courier|menlo|monaco|mono\b|source code|fira 
                         r"inconsolata|等宽", re.I)
 
 
+def latin_fonts(rf):
+    """run 的西文字体（ascii / hAnsi）：判断是不是等宽的代码字体只看它，复杂文种字体 cs 不影响显示。"""
+    return " ".join(rf.get(W(k), "") for k in ("ascii", "hAnsi")) if rf is not None else ""
+
+
 def clean_runs(p, keep_rstyles=(), bold="keep"):
     """去掉 run 上手工刷的字体/字号/颜色，交给段落样式。保留斜体、上下标、下划线。
     bold='keep' 保留加粗（正文里的强调），'drop' 去掉（标题/图表题是否加粗由规范决定）。"""
@@ -781,7 +789,7 @@ def clean_runs(p, keep_rstyles=(), bold="keep"):
             continue
         rf = rPr.find(W("rFonts"))
         fonts = " ".join(rf.attrib.values()) if rf is not None else ""
-        if rf is not None and not _SPECIAL_FONTS.search(fonts) and not MONO_FONTS.search(fonts):
+        if rf is not None and not _SPECIAL_FONTS.search(fonts) and not MONO_FONTS.search(latin_fonts(rf)):
             hint = rf.get(W("hint"))
             rPr.remove(rf)
             if hint == "eastAsia":
@@ -1033,6 +1041,55 @@ def renumber_references(blocks, rep):
     rep.ref_count, rep.ref_foreign = n, foreign
 
 
+# Times New Roman 里明显比一般字母宽或窄的字符（以字号为 1）
+_WIDE_LATIN = {"%": 0.83, "@": 0.92, "&": 0.78, "m": 0.78, "w": 0.72, "M": 0.89, "W": 0.94, "I": 0.33, "J": 0.39,
+               **{c: 0.56 for c in "+=<>±×÷−~"}, **{c: 0.28 for c in "ijlt.,:;/"}, **{c: 0.33 for c in "fr()[]-"}}
+
+
+def text_width(s, size=10.5):
+    """估算一段文字排成一行的宽度（缇，默认五号字）：汉字 1 字宽，西文按 Times New Roman 的大致字宽。"""
+    em = size * 20
+    w = 0.0
+    for ch in s:
+        if unicodedata.east_asian_width(ch) in ("W", "F"):
+            w += em
+        elif ch in "\u200b\u200c\u200d\u2060":
+            continue
+        elif ch.isspace():
+            w += em * 0.25
+        elif ch in _WIDE_LATIN:
+            w += em * _WIDE_LATIN[ch]
+        elif ch.isdigit() or ch.islower():
+            w += em * 0.5
+        elif ch.isupper():
+            w += em * 0.67
+        elif ch.isascii():
+            w += em * 0.33
+        else:
+            w += em * 0.6
+    return int(w)
+
+
+CELL_MARGIN = 216   # Word 默认单元格左右边距各 0.19 厘米
+
+
+NOTE_WORD = re.compile(r"^\s*(?:附注|注)\s*[:：]\s*")   # 表注开头的“注：”“附注：”
+# 表右上方的单位行：规范要求“当表中所有栏目中单位都相同时，应将单位标注在表的右上方，不用‘单位’二字”
+UNIT_WORD = re.compile(r"^\s*([（(])?\s*单\s*位\s*[:：]\s*")
+
+
+def strip_unit_word(p):
+    """去掉单位行里的“单位：”（以及成对的括号），返回是否改动。"""
+    text = para_text(p)
+    m = UNIT_WORD.match(text)
+    if not m or not text[m.end():].strip():
+        return False
+    strip_leading(p, m.end())
+    if m.group(1):
+        nodes = [c for c in text_nodes(p) if c.tag == W("t") and (c.text or "").strip()]
+        if nodes and nodes[-1].text.rstrip()[-1:] in ")）":
+            nodes[-1].text = nodes[-1].text.rstrip()[:-1]
+    return True
 CITE_RE = re.compile(r"[\[［]\d+(?:\s*[-–~,，]\s*\d+)*[\]］]")
 # 带逗号的方括号紧挨着这些字样时是数值区间（“取值区间[1,2]”“x∈[1,2]”“[1,2]之间”），不当文献引用
 _INTERVAL_BEFORE = re.compile(r"(区间|范围|∈|∉|取值|属于|[=＝≤≥<>＜＞])\s*(为|是|在|于|[:：])?\s*$")
@@ -1059,7 +1116,10 @@ def superscript_citations(p, rep):
                 rep.warn(f"正文里的“{ctx}”中，{m.group(0)} 前后像数值区间，按区间处理、没有改成引用上角标；"
                          r"若其实是文献引用，请调整上下文；内容 Markdown 里区间可以写成 \[1,2\] 明确表示")
                 continue
-            pieces += [(text[pos:m.start()], False), (m.group(0), True)]
+            before = text[pos:m.start()]
+            if not (before or text[:m.start()]).endswith(("\u200d", "\u2060")):
+                before += "\u200d"   # Word 的“无宽度不间断”字符：上角标不会被单独挤到下一行行首
+            pieces += [(before, False), (m.group(0), True)]
             pos = m.end()
         if not pieces:
             continue
@@ -1108,7 +1168,7 @@ def _is_code_table(tbl):
             continue
         rf = r.find(W("rPr") + "/" + W("rFonts"))
         total += n
-        if rf is not None and MONO_FONTS.search(" ".join(rf.attrib.values())):
+        if MONO_FONTS.search(latin_fonts(rf)):
             mono += n
     return total > 0 and mono * 2 >= total
 
@@ -1177,8 +1237,9 @@ def fit_images(p, rep, limit=None):
     return n
 
 
-def format_table(tbl, S, keep_rstyles, rep):
-    """三线表：上下线 1.5 磅，表头下线 0.25 磅，无竖线；表内文字五号。"""
+def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
+    """三线表：上下线 1.5 磅，表头下线 0.25 磅，无竖线；表内文字五号。
+    note_follows：表下紧跟表注时，末行设“与下段同页”，表注不会单独落到下一页（规范：表注附注于表下）。"""
     if tbl.find(".//" + W("drawing")) is not None or tbl.find(".//" + W("pict")) is not None:
         rep.warn("有表格里含图片（可能是排版用的表格），未改成三线表，请人工确认")
         return
@@ -1245,13 +1306,21 @@ def format_table(tbl, S, keep_rstyles, rep):
                 _insert_ordered(tcPr, tb, TCPR_ORDER)
             if tcPr.find(W("vAlign")) is None:
                 _set_child(tcPr, "vAlign", TCPR_ORDER, val="center")
-            long_text = len(norm("".join(t.text or "" for t in tc.iter(W("t"))))) > 20
+            cell_text = "".join(t.text or "" for t in tc.iter(W("t")))
+            tcw = tcPr.find(W("tcW"))
+            if tcw is not None and tcw.get(W("type")) in (None, "dxa") and int(tcw.get(W("w"), 0) or 0) > 0:
+                long_text = text_width(cell_text) > int(tcw.get(W("w"))) - CELL_MARGIN   # 一行放不下才算长
+            else:
+                long_text = len(norm(cell_text)) > 20
             for p in tc.findall(W("p")):
                 reset_ppr(p, S["tbl_text"], keep=() if ri < header else ("jc",))
                 if ri < len(rows) - 1 and len(rows) <= 25:   # 短表整表不跨页（长表允许跨页）
                     set_ppr(p, "keepNext")
+                if ri == len(rows) - 1 and note_follows:
+                    set_ppr(p, "keepNext")
                 if ri >= header and long_text and p.find(W("pPr") + "/" + W("jc")) is None:
-                    set_ppr(p, "jc", val="both")
+                    # 一行放不下的单元格左对齐：两端对齐遇到西文单词换行时会把汉字间距拉得很开
+                    set_ppr(p, "jc", val="left")
                 clean_runs(p, keep_rstyles)
     rep.count("表格改为三线表（上下线 1.5 磅、表头线 0.25 磅、无竖线），表内文字五号")
 
@@ -1317,7 +1386,8 @@ GAP_AFTER = {"decl_title": 2, "zh_title": 1, "zh_subtitle": 1, "zh_abs_heading":
              "fig_caption": 1, "tbl": 1, "tbl_note": 1, "ref_heading": 1, "appendix_heading": 0,
              "appendix_title": 1, "ack_heading": 1}
 GAP_ZERO = {("decl_title", "decl_title"), ("zh_title", "zh_subtitle"), ("figure", "fig_caption"),
-            ("tbl_caption", "tbl"), ("tbl_caption", "tbl_unit"), ("tbl_unit", "tbl"), ("tbl", "tbl_note")}
+            ("tbl_caption", "tbl"), ("tbl_caption", "tbl_unit"), ("tbl_unit", "tbl"), ("tbl", "tbl_note"),
+            ("tbl_note", "tbl_note")}
 
 
 def _gap(a, b):
@@ -1326,6 +1396,8 @@ def _gap(a, b):
         return None
     if (ra, rb) in GAP_ZERO:
         return 0
+    if ra == rb == "decl_body" and para_text(b.el).strip().startswith("特此声明"):
+        return 1   # 照封皮模板：“特此声明”与上文空一行
     if a is not None and a.kind == "tbl" and a.zone in ("cover", "decl"):
         ga = None
     else:
@@ -1995,7 +2067,7 @@ def format_document(doc, blocks, rep, renumber=True):
                 "zh_keywords": "plain", "en_keywords": "plain", "fig_caption": "caption",
                 "tbl_caption": "caption", "tbl_note": "tbl_note", "tbl_unit": "tbl_note", "ref_heading": "back",
                 "ack_heading": "back", "appendix_heading": "appendix", "appendix_title": "app_title",
-                "ref_item": "ref", "decl_title": "decl", "decl_body": "body", "body": "body",
+                "ref_item": "ref", "decl_title": "decl", "decl_body": "decl_body", "body": "body",
                 "figure": "figure", "equation": "equation", "blank": "normal"}
     label = {"body": "正文段落统一为小四宋体（西文 Times New Roman）、固定值 20 磅、首行缩进 2 字符、两端对齐",
              "h1": "一级标题：小三黑体、左顶格、2.5 倍行距", "h2": "二级标题：四号黑体、左顶格、2 倍行距",
@@ -2004,7 +2076,15 @@ def format_document(doc, blocks, rep, renumber=True):
              "ref_item": "参考文献条目：五号宋体（西文 Times New Roman）",
              "figure": "图片段落居中、单倍行距（避免固定行距把图片裁掉）"}
 
-    for b in blocks:
+    def after_table(k):
+        """blocks[k] 前面（跳过空行和其他表注）是不是一个普通表格。"""
+        j = k - 1
+        while j >= 0 and blocks[j].kind == "p" and (blocks[j].role in ("blank", "tbl_note")
+                                                    or not para_text(blocks[j].el).strip()):
+            j -= 1
+        return j >= 0 and blocks[j].kind == "tbl" and not is_equation_table(blocks[j].el)
+
+    for bi, b in enumerate(blocks):
         role = b.role
         if b.kind == "tbl":
             if is_equation_table(b.el):
@@ -2012,8 +2092,18 @@ def format_document(doc, blocks, rep, renumber=True):
                     reset_ppr(cp, S["equation"], keep=("jc",))
                 rep.count("公式为 Word 公式（显示模式居中），编号（n）靠右")
             elif b.zone not in ("cover", "decl"):
-                format_table(b.el, S, keep_rs, rep)
+                nxt = next((x for x in blocks[bi + 1:] if not (x.kind == "p" and (x.role == "blank" or not
+                                                                                   para_text(x.el).strip()))), None)
+                format_table(b.el, S, keep_rs, rep, note_follows=nxt is not None and nxt.role == "tbl_note")
             continue
+        if b.kind == "p" and role == "tbl_unit" and strip_unit_word(b.el):
+            rep.count("表格单位标在表的右上方，去掉“单位”二字（规范：不用“单位”二字）")
+        if b.kind == "p" and role == "tbl_note" and after_table(bi):
+            m = NOTE_WORD.match(para_text(b.el))
+            if m:
+                strip_leading(b.el, m.end())
+                prepend_text(b.el, "说明：")
+                rep.count("表注去掉“注”“附注”字样，改以“说明：”开头（规范：表注不出现“附注”或“注”字样）")
         if b.kind == "p" and role == "other" and b.zone not in ("cover", "decl") and para_text(b.el).strip():
             _drop_outline(doc, b.el)
         if b.kind == "p" and role == "cover" and SUBTITLE.match(para_text(b.el)):
@@ -2089,7 +2179,7 @@ def format_document(doc, blocks, rep, renumber=True):
             set_ppr(p, "jc", val="right")
         clean_runs(p, keep_rs, bold="keep" if role in ("body", "ref_item", "equation", "figure", "zh_keywords",
                                                        "en_keywords", "tbl_note", "tbl_unit") else "drop")
-        if role == "body" and b.zone in ("body", "appendix"):
+        if role in ("body", "tbl_note") and b.zone in ("body", "appendix"):   # 表注里的“资料来源：……[3]”也是引用
             superscript_citations(p, rep)
         if role == "body" and has_tall_math(p):
             # 固定值 20 磅会把分式、求和号等高公式裁掉，改成“最小值 20 磅”：普通行仍是 20 磅

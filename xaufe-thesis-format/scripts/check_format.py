@@ -313,8 +313,48 @@ def figure_table_mentions(text):
     return out
 
 
+def is_unit_line(items, i, n):
+    """表题和表格之间的短行：表右上方的单位（“万元”“%”）。"""
+    if len(n) > 20 or n.endswith("。"):
+        return False
+    j, k = i - 1, i + 1
+    while j >= 0 and items[j][0] == "p" and not norm(items[j][2]):
+        j -= 1
+    while k < len(items) and items[k][0] == "p" and not norm(items[k][2]):
+        k += 1
+    return j >= 0 and k < len(items) and items[k][0] == "tbl" and items[j][0] == "p" \
+        and re.match(r"^(附录\w{1,3}[\s\-－]*)?续?表\s*\d+", items[j][2].strip()) is not None
+
+
+def check_unit_word(c, items, i, n, where):
+    """表右上方的单位行不用“单位”二字（规范 2（六）2）d）。"""
+    if not re.match(r"^[(（]?单位[:：]", n):
+        return
+    j = i + 1
+    while j < len(items) and items[j][0] == "p" and not norm(items[j][2]):
+        j += 1
+    if j < len(items) and items[j][0] == "tbl":
+        c.bad(where, "表右上方的单位写了“单位”二字：规范要求单位标在表的右上方，不用“单位”二字（直接写“万元”“%”）")
+
+
+def check_note_word(c, items, i, n, where):
+    """表注不出现“附注”“注”字样（规范 2（六）2）f）；对整个表的说明前用“说明”。"""
+    if not re.match(r"^(附注|注)\s*[:：\d]", n):
+        return
+    j = i - 1
+    while j >= 0 and (items[j][0] == "p" and (not norm(items[j][2]) or re.match(
+            r"^(附注|注[:：\d]|资料来源|数据来源|说明[:：])", norm(items[j][2])))):
+        j -= 1
+    if j >= 0 and items[j][0] == "tbl":
+        c.bad(where, "表注里出现了“注”“附注”字样：规范要求表注不出现“附注”或“注”字样，对整个表的说明前用“说明”")
+
+
 # —— 参考文献实引：正文里的 [n] 上角标 ——
 CITE_NUMS = re.compile(r"[\[［]\s*(\d+(?:\s*[-–~,，、]\s*\d+)*)\s*[\]］]")
+
+
+# 紧挨着这些字样的方括号是数值区间，不是文献引用（与排版脚本的区间判断一致）
+INTERVAL_NEAR = re.compile(r"(区间|范围|∈|∉|取值|属于|[=＝≤≥<>＜＞])\s*(为|是|在|于|[:：])?\s*$")
 
 
 def cited_numbers(s):
@@ -337,7 +377,7 @@ _VAR_JOIN = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_
 _VAR_NOUN_AFTER = re.compile(
     r"^\s?(股|语言|端|站|轮|类|级|型|版|盘|恤|光|射线|线|字|世代|位|档|公司|企业|集团|银行|医院|大学|学院|学校|"
     r"城市|省|市|县|区|镇|村|厂|国|方|组|队|班|卡|证|照|计划|方案|项目|产品|品牌|超|店|社区|小区|楼|栋|座|门|号|"
-    r"系列|款|调|族|题|点|岗|部|科|局|股份|单元|区域|地块)")
+    r"系列|款|调|族|题|点|岗|部|科|局|股份|单元|区域|地块|(?:表示|为|是|代表)?(?:矩阵)?转置)")   # “T 表示转置”：规范用正体
 _VAR_NOUN_BEFORE = re.compile(
     r"(附录|样本|方案|组|类|型|版|款|期|批|厂|题|项|选项|情形|情况|模式|阶段|产品|企业|公司|集团|银行|医院|学校|大学|"
     r"城市|地区|省|市|县|区|村|部门|岗位|用户|客户|人员|同学|学生|老师|教师|先生|女士|小姐|某|维生素|字母|代号|"
@@ -417,7 +457,10 @@ def check(path, pdf=None, orig=None):
             and "PAGEREF" in "".join(x.text or "" for x in el.iter(W + "instrText"))
 
     def is_h1(el, t):
-        return re.match(r"^1\s*\S", t.strip()) and d.ppr(el)["outline"] == 0 and not is_toc_entry(el)
+        # 正文第一章：“1 绪论”，也认“第1章 绪论”“第一章”“一、绪论”（自己排的稿子常见，后面会按标题编号报出来）
+        s = t.strip()
+        return (re.match(r"^1\s*\S", s) or re.match(r"^第\s*[1一]\s*[章部分]", s) or re.match(r"^一\s*[、.．]", s)) \
+            and d.ppr(el)["outline"] == 0 and not is_toc_entry(el)
     for kind, el, t in items:
         n = norm(t)
         if kind == "p" and (is_toc_entry(el) or is_code(d, el)):
@@ -440,6 +483,17 @@ def check(path, pdf=None, orig=None):
             elif "独创性" in n and "声明" in n:
                 zone = "decl"
         zones.append(zone)
+    # 声明标题常分两行（“西安财经大学”在上）：上面那行属于声明页，不算封面（论文没有封面时它是第一行）
+    first_decl = next((i for i, z in enumerate(zones) if z == "decl"), None)
+    if first_decl is not None:
+        j = first_decl - 1
+        while j >= 0 and items[j][0] == "p" and blank(items[j][1]):
+            j -= 1
+        if j >= 0 and zones[j] == "front" and items[j][0] == "p" and norm(items[j][2]) == "西安财经大学":
+            for x in range(j, first_decl):
+                zones[x] = "decl"
+    if not any(z == "front" and (kind == "tbl" or not blank(el)) for z, (kind, el, t) in zip(zones, items)):
+        c.bad("结构", "缺少封面（规范：封面采用学校统一格式，装订在最前面）")
     seen = []
     for z in zones:
         if not seen or seen[-1] != z:
@@ -686,9 +740,16 @@ def check(path, pdf=None, orig=None):
                     c.bad(where, "图片段落是固定行距，图片会被裁切")
             elif el.find(".//" + q("m:oMathPara")) is not None:
                 c.counts["公式"] += 1
-            elif re.match(r"^(注[:：\d]|资料来源|数据来源|说明[:：]|单位[:：])", n) or re.match(r"^[(（][a-z][)）]", n):
+            elif is_unit_line(items, i, n):
+                c.counts["表单位"] += 1        # 规范：单位标注在表的右上方，不用“单位”二字
+                c.check_font(el, where, SONG, None, None)
+                c.check_para(el, where, jc="right")
+                check_unit_word(c, items, i, n, where)
+            elif re.match(r"^(附注[:：]|注[:：\d]|资料来源|数据来源|说明[:：]|单位[:：])", n) or re.match(r"^[(（][a-z][)）]", n):
                 if not re.match(r"^[(（][a-z][)）]", n):   # 子图题规范未规定字体，跟随图题即可
                     c.check_font(el, where, SONG, None, None)
+                check_note_word(c, items, i, n, where)
+                check_unit_word(c, items, i, n, where)
             else:
                 c.counts["正文段"] += 1
                 c.check_font(el, where, SONG, TNR, 12, allow_bold_runs=True)
@@ -718,16 +779,36 @@ def check(path, pdf=None, orig=None):
                 c.check_font(el, where, SONG, TNR, 12, allow_bold_runs=True)
                 c.check_para(el, where, line=400, rule=["exact", "atLeast"], first=2)
         elif z == "appendix":
+            j = i - 1
+            while j >= 0 and items[j][0] == "p" and blank(items[j][1]):
+                j -= 1
             if re.match(r"^附录[0-9A-Za-z一二三四五六七八九十]{0,3}$", n):
                 c.counts["附录"] += 1
                 c.check_font(el, where, HEI, None, 16)
                 c.check_para(el, where, jc=["left", "both"])
+            elif j >= 0 and items[j][0] == "p" and re.match(r"^附录[0-9A-Za-z一二三四五六七八九十]{0,3}$", norm(items[j][2])) \
+                    and len(n) <= 40 and not n.endswith(("。", "：", ":")):
+                c.counts["附录标题"] += 1      # 规范：附录标题用三号黑体
+                c.check_font(el, where, HEI, None, 16)
+            elif re.match(r"^附录\w{1,3}[\s\-－]*续?[图表]\s*\d+", t.strip()) and (
+                    "caption" in sname or "题注" in sname or len(n) <= 60 and not n.endswith("。")):
+                c.counts["附录图题" if re.match(r"^附录\w{1,3}[\s\-－]*续?图", t.strip()) else "附录表题"] += 1
+                c.check_font(el, where, HEI, TNR, 10.5)   # 附录图表题同正文：五号黑体居中
+                c.check_para(el, where, jc="center")
+            elif is_unit_line(items, i, n):
+                c.counts["表单位"] += 1
+                c.check_font(el, where, SONG, None, None)
+                c.check_para(el, where, jc="right")
+                check_unit_word(c, items, i, n, where)
+            elif re.match(r"^(附注[:：]|注[:：\d]|资料来源|数据来源|说明[:：])", n):
+                c.check_font(el, where, SONG, None, None)
+                check_note_word(c, items, i, n, where)
         elif z == "decl" and "独创性" in n:
             c.check_font(el, where, SONG, None, 22, bold=True)
             c.check_para(el, where, jc="center")
     # —— 先文后图表、参考文献实引、变量斜体（正文和附录） ——
     mentions, captions = [], []                 # (下标, 这段按编号提到的图表)；(下标, 图表题的编号)
-    cited, cited_sup, var_hits = set(), set(), []
+    cited, cited_sup, var_hits, plain_cites = set(), set(), [], []
     for i, (kind, el, t) in enumerate(items):
         z = zones[i]
         if z not in ("body", "appendix"):
@@ -745,6 +826,11 @@ def check(path, pdf=None, orig=None):
             flags = char_flags(d, p)
             cited |= cited_numbers(pt)
             cited_sup |= cited_numbers("".join(ch if vert else " " for ch, _, vert, _ in flags))
+            fs = "".join(ch for ch, _, _, _ in flags)
+            for m in CITE_NUMS.finditer(fs):     # 像引用却不是上角标的 [n]（数值区间除外）
+                if not any(flags[k][2] for k in range(m.start(), m.end())) \
+                        and not INTERVAL_NEAR.search(fs[max(0, m.start() - 8):m.start()]):
+                    plain_cites.append((cited_numbers(m.group(0)), fs[max(0, m.start() - 12):m.end()]))
             sname = d.style_name(d.pstyle(p))
             cm = CAPTION.match(pt.strip()) if kind == "p" else None
             if cm and ("caption" in sname or "题注" in sname or len(norm(pt)) <= 60 and not norm(pt).endswith("。")):
@@ -765,11 +851,29 @@ def check(path, pdf=None, orig=None):
         else:
             c.bad(where, f"正文里没有按编号提到“{label}”：规范要求先文后{kind}，{kind}前要有“×××见{label}”"
                          f"这样的引{kind}用语（“见下{kind}”“见附{kind}”不算）")
+    # 用图、用表交待：图表之后、下一个标题之前，正文里要再按编号提到它（“从图1可见……”“由表2可见……”）
+    heads = [i for i, (kind, el, t) in enumerate(items)
+             if kind == "p" and zones[i] in ("body", "appendix") and not blank(el)
+             and (d.ppr(el)["outline"] is not None or d.style_name(d.pstyle(el)).startswith("heading"))]
+    no_follow = []
+    for cap_i, (app, kind, num) in captions:
+        end = next((h for h in heads if h > cap_i), len(items))
+        if not any((app, kind, num) in got for i, got in mentions if cap_i < i < end):
+            no_follow.append(f"附录{app}{kind}{num}" if app else f"{kind}{num}")
+    if no_follow:
+        c.notes.append(f"有 {len(no_follow)} 个图表后面（到下一个标题之前）没有再按编号提到它：{'、'.join(no_follow[:12])}"
+                       f"{'…' if len(no_follow) > 12 else ''}。规范要求图表要有“用图交待”“用表交待”"
+                       "（如“从图1可见……”“由表2可见……”，写在图表之后），请在图表后补一两句对它的分析")
     if ref_n:
         missing = [k for k in range(1, ref_n + 1) if k not in cited]
         if missing:
             c.bad("参考文献", f"{'、'.join(f'[{k}]' for k in missing[:12])}{'…' if len(missing) > 12 else ''} "
                           "在正文中没有引用（规范：参考文献采用实引方式，在文中用上角标标注序号）")
+        flat = [ctx for nums, ctx in plain_cites if nums and min(nums) >= 1 and max(nums) <= ref_n]
+        if flat:
+            c.notes.append(f"有 {len(flat)} 处像文献引用的 [n] 不是上角标（规范：正文中引用文献用上角标标注序号），如："
+                           f"{'；'.join(f'“{x}”' for x in flat[:6])}{'…' if len(flat) > 6 else ''}。"
+                           "是文献引用的改成上角标；数值区间等不是引用的不用改")
         extra = sorted(k for k in cited_sup if k > ref_n)
         if extra:
             c.bad("参考文献", f"正文上角标引用了 {'、'.join(f'[{k}]' for k in extra[:12])}，但参考文献只有 {ref_n} 条")
@@ -832,13 +936,10 @@ def check(path, pdf=None, orig=None):
         if any("目录尚未生成" in tx for tx in pages):
             c.bad("目录", "PDF 里的目录还是占位文字：这份 PDF 没有更新目录，不能当作成品预览")
         # 每个部分另起一页：它的第一段应是所在页的第一行文字
-        starts, last_text = {}, ""
+        starts = {}
         for i, (kind, el, t) in enumerate(items):
             if kind == "p" and not blank(el) and zones[i] not in starts:
-                # 声明标题常分两行（“西安财经大学”在上），页首应是上面那行
-                starts[zones[i]] = norm(last_text if zones[i] == "decl" and norm(last_text) == "西安财经大学" else t)[:8]
-            if kind == "p" and not blank(el):
-                last_text = t
+                starts[zones[i]] = norm(t)[:8]   # 声明页从“西安财经大学”那行算起（分区时已归入声明）
         prev_page = 1 if "front" in starts else 0   # 封面至少占第 1 页，后面的部分只能从第 2 页往后找
         for z, head in starts.items():
             if z == "front" or not head:
@@ -876,8 +977,9 @@ def check(path, pdf=None, orig=None):
         # 声明签名区统一成模板写法时，“作者签名：”“日期：”这类标签会换掉（填的内容照搬）：比对时抹掉标签
         unify = lambda s: re.sub(r"[\^_{}()（）\[\]|]", "", re.sub(
             r"(?<=[图表])\d+([.\-－—–]\d+)?|[（(]\d+([.\-－—–]\d+)?[)）]$|^副标题|^——|[;；,，、:：。.]|"
-            r"(?:毕业论文|论文作者|作者|学生|本人)?签名(?=[:：])|日期(?=[:：])",
-            "", s.replace("−", "-").replace("∗", "*")))
+            r"(?:毕业论文|论文作者|作者|学生|本人)?签名(?=[:：])|日期(?=[:：])|"
+            r"^(?:附注|注|单位)(?=[:：])",   # 表注的“注：”改成了“说明：”，单位行去掉了“单位”二字
+            "", s.replace("−", "-").replace("∗", "*").replace("\u200d", "").replace("\u2060", "")))
         math_text = lambda p: "".join(t.text or "" for t in p.iter(q("m:t")))
         out_text = unify(norm("".join(text_of(p) + math_text(p) for p in d.body.iter(W + "p"))).casefold())
         missing = []

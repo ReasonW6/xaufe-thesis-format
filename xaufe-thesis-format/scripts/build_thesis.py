@@ -18,7 +18,7 @@ import _deps  # noqa: E402,F401  工作区里 .xaufe-deps 的依赖
 
 from docx import Document  # noqa: E402
 from docx.oxml import OxmlElement  # noqa: E402
-from docx.shared import Cm  # noqa: E402
+from docx.shared import Cm, Twips  # noqa: E402
 from docx.text.paragraph import Paragraph  # noqa: E402
 
 import cover  # noqa: E402
@@ -34,15 +34,85 @@ KEYMAP = {"title": "title", "题目": "title", "论文题目": "title", "subtitl
           "date": "date", "完成日期": "date", "keywords": "keywords", "关键词": "keywords",
           "keywords_en": "keywords_en", "英文关键词": "keywords_en"}
 
-# 行内公式 $…$ 前后只排除英文字母数字（中文习惯不留空格：“其中$x$为…”）
-TOKEN = re.compile(r"(\*\*.+?\*\*|(?<![\*\w])\*[^*\s](?:[^*]*[^*\s])?\*(?!\*)|<sup>.+?</sup>|<sub>.+?</sub>"
+# 行内公式 $…$、斜体 *K* 前面只排除英文字母数字（中文习惯不留空格：“其中$x$为…”“前*K*个”；
+# 用 \w 会把汉字也排除掉，“前*K*个”就不认了）
+TOKEN = re.compile(r"(\*\*.+?\*\*|(?<![\*A-Za-z0-9_])\*[^*\s](?:[^*]*[^*\s])?\*(?!\*)|<sup>.+?</sup>|<sub>.+?</sub>"
                    r"|\[\^[^\]]+\]|(?<![\\$A-Za-z0-9])\$(?=\S)(?:\\\$|[^$\n])+?(?<=\S)\$(?![A-Za-z0-9$]))")
 # 转义的方括号 \[ \]：输出普通方括号，不当文献引用（如数值区间 \[1,2\]）
 ESCAPED_BRACKET = re.compile(r"\\([\[\]])")
+# 负数的负号：前面不是字母、数字、右括号（排除“2019-05”“A-1”“f(x)-1”这类连字符和减号），后面紧跟数字。
+# 改成减号“−”，后面加 Word 的“无宽度不间断”字符（U+200D），Word 就不会在负号后面断行（“[−”留在行尾）
+NEG_NUMBER = re.compile(r"(?<![A-Za-z0-9_.)\]）}\u2212-])[-\u2212](?=\d)")
+NO_BREAK = "\u200d"
 # 围栏代码块：``` 或 ~~~ 开头（可带语言名），到同样的围栏结束
 FENCE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
 CODE_FONT, CODE_SIZE = "Consolas", 10.5    # 代码：等宽字体，五号
 FIG_TOLERANCE = 0.10                       # 插入宽度与图片原生宽度相差超过 10% 时提醒
+
+
+# ── 表格列宽 ──
+# python-docx 建的表各列等宽、总宽 6 英寸（比版心窄），长短不一的列容易把短列撑空、长列挤成好几行。
+# 这里按内容估列宽（五号字，字宽见 xufe_format.text_width；单元格左右边距共 216 缇），表格占满版心：
+# 放得下时各列按单行所需宽度比例分配；放不下时找最少的折行数 k，使每列都能折成 k 行以内，剩下的宽度按需要分配。
+CELL_PAD = xf.CELL_MARGIN + 40
+_MARKUP = re.compile(r"\*\*|(?<![A-Za-z0-9_])\*|\$|\\(?=[\[\]])|</?su[pb]>")
+_CJK = "\u2e80-\u9fff\u3000-\u303f\uff00-\uffef"
+_PIECE = re.compile(rf"[{_CJK}]|\s+|[^\s{_CJK}]+")   # 汉字逐字可断，空格处可断，连续的西文不断开
+_text_width = xf.text_width
+
+
+def _lines(text, width):
+    """文字在宽 width（缇）的单元格里折成几行。"""
+    n, cur = 1, 0
+    for piece in _PIECE.findall(text):
+        w = _text_width(piece)
+        if cur and cur + w > width and not piece.isspace():
+            n, cur = n + 1, w
+        else:
+            cur += w
+    return n
+
+
+def _fit(texts, k, lo, hi):
+    """让 texts 里每段文字都折成不超过 k 行所需的最小宽度（hi 一定够用）。"""
+    while hi - lo > 20:
+        mid = (lo + hi) // 2
+        if all(_lines(t, mid) <= k for t in texts):
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def column_widths(rows, ncols, total=None):
+    total = total or xf.TEXT_WIDTH
+    cols = [[_MARKUP.sub("", row[k]) if k < len(row) else "" for row in rows] for k in range(ncols)]
+    want = [max(_text_width(t) for t in c) + CELL_PAD for c in cols]
+    need = [max([_text_width(p) for t in c for p in _PIECE.findall(t) if not p.isspace()], default=0) + CELL_PAD
+            for c in cols]
+    if sum(want) <= total:
+        return [int(w * total / sum(want)) for w in want]
+    if sum(need) >= total:
+        return [int(w * total / sum(need)) for w in need]
+    width = need
+    for k in range(2, 10):
+        trial = [_fit(c, k, n - CELL_PAD, w - CELL_PAD) + CELL_PAD for c, n, w in zip(cols, need, want)]
+        if sum(trial) <= total:
+            width = trial
+            break
+    spare, extra = total - sum(width), [w - x for w, x in zip(want, width)]
+    return [int(x + spare * e / sum(extra)) for x, e in zip(width, extra)]
+
+
+# 表题与表格之间的单位行：“单位：万元”“（单位：%）”
+UNIT_LINE = re.compile(r"^[（(]?\s*单\s*位\s*[:：]\s*\S.{0,18}$")
+
+
+def skip_blank(lines, i):
+    """从第 i 行起跳过空行，返回第一个非空行的下标。"""
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    return i
 
 
 def open_fence(ln):
@@ -143,7 +213,11 @@ class Builder:
 
     def plain(self, p, text, **fmt):
         """普通文字。转义的方括号单独成一个 run，标上 vertAlign=baseline（显示不变）：
-        格式引擎改引用上角标时跳过带 vertAlign 的 run，方括号又和数字分在两个 run 里，就不会被当成引用。"""
+        格式引擎改引用上角标时跳过带 vertAlign 的 run，方括号又和数字分在两个 run 里，就不会被当成引用。
+        负数的负号改成“−”并和数字连排（见 NEG_NUMBER）。"""
+        text, n = NEG_NUMBER.subn("\u2212" + NO_BREAK, text)
+        if n:
+            self.rep.count("负数的负号改为减号“−”并与数字连排（避免在负号后断行）", n)
         pos = 0
         for m in ESCAPED_BRACKET.finditer(text):
             if m.start() > pos:
@@ -271,10 +345,12 @@ class Builder:
             self.add(p, "p", "other")
         self.rep.count("代码块按等宽字体（Consolas 五号）原样输出，不套正文格式")
 
-    def table(self, caption, rows):
+    def table(self, caption, rows, unit=None):
         self.tbl += 1
         prefix = f"附录{self.appendix_no}" if self.appendix_no else ""
         self.para("tbl_caption", f"{prefix}表{self.tbl} {caption or ''}".rstrip(), inline=False)
+        if unit:
+            self.para("tbl_unit", unit)   # 排版时去掉“单位”二字、靠右
         if not caption:
             self.rep.warn(f"表{self.tbl} 没有表题（在表格上一行写“表：表题”）")
         ncols = max(len(r) for r in rows)
@@ -284,6 +360,10 @@ class Builder:
         for tr, row in zip(tbl._tbl.findall(W("tr")), rows):
             for tc, text in zip(tr.findall(W("tc")), row):
                 self.inline(tc.find(W("p")), text)
+        for col, w in zip(tbl.columns, column_widths(rows, ncols)):
+            col.width = Twips(w)
+            for cell in col.cells:
+                cell.width = Twips(w)
 
     def equation(self, text):
         self.eq += 1
@@ -329,7 +409,7 @@ class Builder:
         self.cover()
         self.declaration()
         m = self.meta
-        sec, kw_done, pending_caption = "pre", False, None
+        sec, kw_done, pending_caption, pending_unit = "pre", False, None, None
         i, lines = 0, self.lines
 
         def close():
@@ -425,8 +505,12 @@ class Builder:
                 self.figure(img.group(1), img.group(2).strip(), float(img.group(3)) if img.group(3) else None)
                 continue
             cap = re.match(r"^(?:表|Table)\s*[:：]\s*(.*)$", ln, re.I)
-            if cap and i < len(lines) and lines[i].strip().startswith("|"):
-                pending_caption = cap.group(1).strip()
+            j = skip_blank(lines, i)
+            unit = UNIT_LINE.match(lines[j].strip()) if cap and j < len(lines) else None
+            if unit:                       # 表题下一行的“单位：万元”：放到表的右上方
+                j = skip_blank(lines, j + 1)
+            if cap and j < len(lines) and lines[j].strip().startswith("|"):   # 表题和表格之间空了行也认
+                pending_caption, pending_unit, i = cap.group(1).strip(), unit and unit.group(0), j
                 continue
             if ln.startswith("|"):
                 rows = []
@@ -436,12 +520,15 @@ class Builder:
                     if not all(re.fullmatch(r":?-{2,}:?", c) for c in cells):
                         rows.append(cells)
                     i += 1
-                self.table(pending_caption, rows)
-                pending_caption = None
-                nxt = lines[i].strip() if i < len(lines) else ""
-                if re.match(r"^(?:注[:：\d]|说明[:：]|资料来源|数据来源|来源[:：])", nxt):
+                self.table(pending_caption, rows, pending_unit)
+                pending_caption = pending_unit = None
+                while True:                # 表注（可以有几条，和表格之间空了行也认）
+                    j = skip_blank(lines, i)
+                    nxt = lines[j].strip() if j < len(lines) else ""
+                    if not re.match(r"^(?:附注[:：]|注[:：\d]|说明[:：]|资料来源|数据来源|来源[:：])", nxt):
+                        break
                     self.para("tbl_note", nxt)
-                    i += 1
+                    i = j + 1
                 continue
             if ln.startswith("$$"):
                 buf = ln[2:]
