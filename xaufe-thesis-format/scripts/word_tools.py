@@ -120,6 +120,8 @@ $word.DisplayAlerts = 0
 try { $word.AutomationSecurity = 3 } catch {}
 try {
   $doc = $word.Documents.Open($env:XUFE_IN, $false, $true, $false)
+  # 旧版兼容模式（.doc 等）先“转换”成新格式：新版 Word 存进 .doc 的公式是图片，转换后还原成可编辑的公式
+  try { if ($doc.CompatibilityMode -lt 15) { $doc.Convert() } } catch {}
   $doc.SaveAs2($env:XUFE_OUT, 16)
   $doc.Close($false)
 } finally { $word.Quit() }

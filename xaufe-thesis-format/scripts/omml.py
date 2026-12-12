@@ -148,8 +148,11 @@ def _breaks_term(t):
 # ───────────────────────── 语法 ─────────────────────────
 
 class Parser:
-    def __init__(self, src):
+    def __init__(self, src, unknown=None):
         self.src = src
+        # unknown 是列表时：不认识的命令按原样当正体文字放进公式、记下命令名，其余部分照常转换；
+        # 是 None 时遇到就报错（调用方整串退回原文）
+        self.unknown = unknown
         self.spans = tokenize(src)
         self.toks = [t for t, _, _ in self.spans]
         self.i = 0
@@ -403,6 +406,9 @@ class Parser:
             return nxt
         if name in ("mathop",):
             return self.arg(font="p")
+        if self.unknown is not None:
+            self.unknown.append("\\" + name)
+            return Run("\\" + name, sty="p")
         raise LatexError(f"不认识的命令 \\{name}")
 
     def raw_text(self):
@@ -440,8 +446,8 @@ class Parser:
 
     def environment(self, font):
         env = "".join(self.raw_arg()).rstrip("*")
-        if env == "array":
-            self.raw_arg()   # 列格式
+        if env in ("array", "alignat", "alignedat"):
+            self.raw_arg()   # 列格式 / 对齐组数
         rows, row = [], []
         while True:
             t = self.peek()
@@ -462,6 +468,22 @@ class Parser:
                 row = []
         if row and any(row):
             rows.append(row)
+        if env in ("aligned", "align", "split", "eqnarray", "alignat", "alignedat") and any(len(r) > 1 for r in rows):
+            # 按 & 对齐：排成无边框的矩阵，列交替右对齐、左对齐，列间距 0，两列的分界就是对齐点。
+            # 不用 eqArr + m:aln：Word 另存时只保留第一行的对齐点，后面各行就对不齐了。
+            ncol = max(len(r) for r in rows)
+            jc = ["right", "center", "left"] if env == "eqnarray" and ncol == 3 else \
+                ["right" if j % 2 == 0 else "left" for j in range(ncol)]
+            for r in rows:
+                for j in range(1, len(r)):
+                    if not r[j]:
+                        continue
+                    if jc[j] == "left":
+                        # 列间距是 0，单元格开头的“=”会丢掉左边的间距：补一个四分之一字宽的空格（≈单行公式里的间距）
+                        r[j] = [Run("\u2005")] + r[j]
+                    elif env != "eqnarray" and j % 2 == 0:
+                        r[j] = [Run("\u2003\u2003")] + r[j]   # alignat 的多组对齐：组与组之间空两个字宽
+            return Node("m", rows=rows, jc=jc, gap=0)
         if env in ("aligned", "align", "split", "gathered", "gather", "eqnarray", "alignat"):
             return Node("eqarr", rows=[_join_aligned(r) for r in rows])
         if env in ("cases", "dcases"):
@@ -654,10 +676,16 @@ def _node_xml(n, parent):
         rows = a["rows"]
         ncol = max(len(r) for r in rows) if rows else 1
         m = _el("m", parent)
-        mc = _el("mc", _el("mcs", _el("mPr", m)))
-        mcpr = _el("mcPr", mc)
-        _el("count", mcpr, val=ncol)
-        _el("mcJc", mcpr, val="center")
+        mpr = _el("mPr", m)
+        if a.get("gap") is not None:
+            _el("cGpRule", mpr, val=3)       # 3 = 列间距取 cGp 的固定值（默认的单倍间距太宽）
+            _el("cGp", mpr, val=a["gap"])   # mPr 里 cGpRule、cGp 要在 mcs 前面
+        mcs = _el("mcs", mpr)
+        jcs = a.get("jc")          # 每列各自的对齐；没给就所有列居中
+        for jc in jcs or ["center"]:
+            mcpr = _el("mcPr", _el("mc", mcs))
+            _el("count", mcpr, val=1 if jcs else ncol)
+            _el("mcJc", mcpr, val=jc)
         for r in rows:
             mr = _el("mr", m)
             for j in range(ncol):
@@ -670,32 +698,36 @@ def _node_xml(n, parent):
         raise LatexError(f"内部错误：未知节点 {k}")
 
 
-def parse(src):
-    p = Parser(src)
+def parse(src, unknown=None):
+    p = Parser(src, unknown)
     items = p.expr()
     if p.peek() is not None:
         raise LatexError(f"多余的 “{p.peek()}”")
     return items
 
 
-def latex_to_omath(src):
+def latex_to_omath(src, unknown=None):
+    """unknown：传一个列表，就容忍不认识的命令（原样放进公式，命令名记进列表，由调用方提示）。"""
     om = _el("oMath")
+    mark = len(unknown) if unknown is not None else 0
     try:
-        items = parse(src)
+        items = parse(src, unknown)
     except LatexError:
         # 多行公式直接用 \\ 换行、& 对齐，没写 aligned 环境：补上再试一次
         if ("\\\\" in src or "&" in src) and "\\begin" not in src:
-            items = parse("\\begin{aligned}" + src + "\\end{aligned}")
+            if unknown is not None:
+                del unknown[mark:]
+            items = parse("\\begin{aligned}" + src + "\\end{aligned}", unknown)
         else:
             raise
     _items_xml(items, om)
     return om
 
 
-def latex_to_omath_para(src, jc="center"):
+def latex_to_omath_para(src, jc="center", unknown=None):
     para = _el("oMathPara")
     _el("jc", _el("oMathParaPr", para), val=jc)
-    para.append(latex_to_omath(src))
+    para.append(latex_to_omath(src, unknown))
     return para
 
 

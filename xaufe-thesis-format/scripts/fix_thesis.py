@@ -864,6 +864,7 @@ def main():
     # 先接受修订、把尾注换成脚注：识别结构要看定稿后的文字
     if not a.keep_revisions and prepare.has_revisions(doc):
         prepare.accept_revisions(doc, rep)
+    prepare.warn_comments(doc, rep)
     prepare.endnotes_to_footnotes(doc, rep)
     prepare.merge_continued_tables(doc, rep)
     blocks = detect(doc, extract_blocks(doc), forced)

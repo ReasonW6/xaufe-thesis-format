@@ -876,26 +876,73 @@ SUBTITLE = re.compile(r"^\s*(?:论文)?副\s*标\s*题\s*[:：]\s*|^\s*(?:——
 CHAP = r"\d+[\.\-－—–]\d+"
 
 
+EQ_ONLY_LABEL = re.compile(r"^\s*[（(](?:附录\d+[-－])?\d+(?:[.\-－—–]\d+)?[)）]\s*$")
+
+
+def equation_layout(tbl):
+    """排公式用的表格：不超过 3 行，每行最后一格只有编号（n），其余格没有文字、只有公式（Word 公式、公式对象或图片）。
+    公式是图片的情况：新版 Word 另存为 .doc 时会把公式存成图片。"""
+    rows = tbl.findall(W("tr"))
+    if not rows or len(rows) > 3:
+        return False
+    for tr in rows:
+        tcs = tr.findall(W("tc"))
+        if len(tcs) < 2 or not EQ_ONLY_LABEL.match("".join(t.text or "" for t in tcs[-1].iter(W("t")))):
+            return False
+        if norm("".join(t.text or "" for tc in tcs[:-1] for t in tc.iter(W("t")))):
+            return False
+    return any(tbl.find(".//" + x) is not None for x in (qn("m:oMath"), W("object"), W("pict"), W("drawing")))
+
+
+def _is_equation_block(b):
+    """公式表格：本脚本排的（带标记），原稿里自己用表格排的公式（含公式、不超过 3 行），或公式是图片的排版表格。"""
+    if b.kind != "tbl":
+        return False
+    if is_equation_table(b.el):
+        return True
+    has_eq = b.el.find(".//" + qn("m:oMath")) is not None or any(_is_equation_object(o) for o in b.el.iter(W("object")))
+    return has_eq and len(b.el.findall(W("tr"))) <= 3 or equation_layout(b.el)
+
+
+def _equation_label_paras(tbl):
+    """公式表格每行最后一格里写着编号（n）的段落。"""
+    out = []
+    for tr in tbl.findall(W("tr")):
+        tcs = tr.findall(W("tc"))
+        if tcs:
+            out += [p for p in tcs[-1].findall(W("p")) if EQ_LABEL.search(para_text(p))]
+    return out
+
+
 def sequential_numbers(blocks, rep):
-    """规范要求图、表、公式全文顺序编号：把“图2-1”“（2-1）”改成“图1”“（1）”，正文里的引用一起改。"""
-    caps = [b for b in blocks if b.role in ("fig_caption", "tbl_caption", "equation") and b.zone != "appendix"]
-    def label(b):
-        t = para_text(b.el)
-        m = CAPTION_RE.match(t) if b.role != "equation" else re.search(r"[（(](\d+(?:[\.\-－—–]\d+)?)[)）]\s*$", t)
-        return m, (m.group(2) if b.role != "equation" else "式") if m else None
-    found = [(b, *label(b)) for b in caps]
-    if not any(m and re.fullmatch(CHAP, m.group(m.lastindex)) for _, m, _ in found) \
-            or any(has_field(b.el) for b, m, _ in found if m and b.role != "equation"):
+    """规范要求图、表、公式全文顺序编号：把“图2-1”“（2-1）”改成“图1”“（1）”，正文里的引用一起改。
+    公式可能是段落，也可能排在表格里（编号在最后一格），按在文中出现的顺序一起编。"""
+    caps, items = [], []     # items：(段落元素, 角色)
+    for b in blocks:
+        if b.zone == "appendix":
+            continue
+        if b.role in ("fig_caption", "tbl_caption", "equation"):
+            caps.append(b)
+            items.append((b.el, b.role))
+        elif _is_equation_block(b):
+            items += [(p, "equation") for p in _equation_label_paras(b.el)]
+    def label(el, role):
+        t = para_text(el)
+        m = CAPTION_RE.match(t) if role != "equation" else re.search(r"[（(](\d+(?:[\.\-－—–]\d+)?)[)）]\s*$", t)
+        return m, (m.group(2) if role != "equation" else "式") if m else None
+    found = [(el, role, *label(el, role)) for el, role in items]
+    if not any(m and re.fullmatch(CHAP, m.group(m.lastindex)) for _, _, m, _ in found) \
+            or any(has_field(el) for el, role, m, _ in found if m and role != "equation"):
         return
     seq, new = {}, {}
-    for b, m, kind in found:
+    for el, role, m, kind in found:
         if not m:
             continue
         g = m.lastindex
-        if not (b.role != "equation" and m.group(1)):      # “续表”沿用上一个编号
+        if not (role != "equation" and m.group(1)):      # “续表”沿用上一个编号
             seq[kind] = seq.get(kind, 0) + 1
         new[(kind, m.group(g))] = str(seq.get(kind, 1))
-        replace_span(b.el, m.start(g), m.end(g), new[(kind, m.group(g))])
+        replace_span(el, m.start(g), m.end(g), new[(kind, m.group(g))])
     ref = re.compile(r"(图|表)[\s　]*(%s)(?![\d\.\-－])|(?<=式)([（(])(%s)(?=[)）])" % (CHAP, CHAP))
     n = 0
     for b in blocks:
@@ -1094,6 +1141,7 @@ CITE_RE = re.compile(r"[\[［]\d+(?:\s*[-–~,，]\s*\d+)*[\]］]")
 # 带逗号的方括号紧挨着这些字样时是数值区间（“取值区间[1,2]”“x∈[1,2]”“[1,2]之间”），不当文献引用
 _INTERVAL_BEFORE = re.compile(r"(区间|范围|∈|∉|取值|属于|[=＝≤≥<>＜＞])\s*(为|是|在|于|[:：])?\s*$")
 _INTERVAL_AFTER = re.compile(r"^\s*(区间|之间|范围)")
+_HALF_CITE = str.maketrans("［］，～", "[],~")
 
 
 def superscript_citations(p, rep):
@@ -1119,7 +1167,10 @@ def superscript_citations(p, rep):
             before = text[pos:m.start()]
             if not (before or text[:m.start()]).endswith(("\u200d", "\u2060")):
                 before += "\u200d"   # Word 的“无宽度不间断”字符：上角标不会被单独挤到下一行行首
-            pieces += [(before, False), (m.group(0), True)]
+            cite = m.group(0).translate(_HALF_CITE)
+            if cite != m.group(0):
+                rep.count("文献引用里的全角方括号、逗号改为半角，如 ［1］→[1]")
+            pieces += [(before, False), (cite, True)]
             pos = m.end()
         if not pieces:
             continue
@@ -1240,6 +1291,12 @@ def fit_images(p, rep, limit=None):
 def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
     """三线表：上下线 1.5 磅，表头下线 0.25 磅，无竖线；表内文字五号。
     note_follows：表下紧跟表注时，末行设“与下段同页”，表注不会单独落到下一页（规范：表注附注于表下）。"""
+    if equation_layout(tbl):
+        rep.count("公式排版用的表格（公式居中、编号靠右）保持原样")
+        if tbl.find(".//" + qn("m:oMath")) is None and tbl.find(".//" + W("object")) is None:
+            rep.warn("有公式是图片（新版 Word 另存为 .doc 时会这样）：建议在 Word 里换成公式（插入 → 公式）；"
+                     "从 .doc 转来的，用 word_tools.py to-docx 重新转换可以还原成可编辑的公式")
+        return
     if tbl.find(".//" + W("drawing")) is not None or tbl.find(".//" + W("pict")) is not None:
         rep.warn("有表格里含图片（可能是排版用的表格），未改成三线表，请人工确认")
         return
@@ -1398,8 +1455,10 @@ def _gap(a, b):
         return 0
     if ra == rb == "decl_body" and para_text(b.el).strip().startswith("特此声明"):
         return 1   # 照封皮模板：“特此声明”与上文空一行
-    if a is not None and a.kind == "tbl" and a.zone in ("cover", "decl"):
-        ga = None
+    if ra == rb and ra in ("body", "ref_item") and a.zone == b.zone:
+        return 0   # 正文段落之间、参考文献条目之间不空行（多按的回车）
+    if a is not None and a.kind == "tbl" and (a.zone in ("cover", "decl") or _is_equation_block(a)):
+        ga = None   # 封面、声明里的表格和编号公式（无框线的公式表格）不按“表后空一行”
     else:
         ga = GAP_AFTER.get(ra)
     gb = GAP_BEFORE.get(rb)
@@ -1769,6 +1828,53 @@ class Report:
         return "\n".join(out) + "\n"
 
 
+def _cite_numbers(s):
+    """[2,3] [4-6] 里的各个序号，按写的先后。"""
+    out = []
+    for part in re.split(r"\s*[,，、]\s*", s.strip("[]［］ ")):
+        rng = re.fullmatch(r"(\d+)\s*[-–~～]\s*(\d+)", part)
+        if rng and int(rng.group(1)) <= int(rng.group(2)) <= int(rng.group(1)) + 100:
+            out += range(int(rng.group(1)), int(rng.group(2)) + 1)
+        else:
+            out += [int(x) for x in re.findall(r"\d+", part)]
+    return out
+
+
+def citation_checks(blocks, rep):
+    """规范：参考文献按正文中出现的先后顺序连续编号。看上角标引用里各序号第一次出现的先后，
+    以及像引用、却超出参考文献条数的 [n]（没改成上角标，留在正文里）。只提示不改。"""
+    if not rep.ref_count:
+        return
+    first, over = [], []
+    for b in blocks:
+        if b.kind != "p" or b.zone not in ("body", "appendix") or b.role not in ("body", "tbl_note"):
+            continue
+        sup = "".join(
+            "".join(t.text or "" for t in r.findall(W("t"))) if (va := r.find(W("rPr") + "/" + W("vertAlign"))) is not None
+            and va.get(W("val")) == "superscript" else " " for r in iter_runs(b.el))
+        for m in CITE_RE.finditer(sup):
+            first += [k for k in _cite_numbers(m.group(0)) if k not in first]
+        text = para_text(b.el)
+        for m in CITE_RE.finditer(text):
+            nums = _cite_numbers(m.group(0))
+            if nums and min(nums) >= 1 and rep.ref_count < max(nums) <= rep.ref_count + 50 \
+                    and not _INTERVAL_BEFORE.search(text[:m.start()]) and not _INTERVAL_AFTER.match(text[m.end():]):
+                over.append(m.group(0))
+    if over:
+        rep.warn(f"正文里的 {'、'.join(dict.fromkeys(over))} 像文献引用，但参考文献只有 {rep.ref_count} 条，没有改成上角标："
+                 "是引用就补上文献或改正序号")
+    seq = [k for k in first if k <= rep.ref_count]
+    brk = next((j for j, k in enumerate(seq) if k != j + 1), None)
+    if brk is not None:
+        rep.warn(f"参考文献没按正文首次引用的先后编号：正文里第 {brk + 1} 个首次出现的是 [{seq[brk]}]，按先后应为 [{brk + 1}]"
+                 f"（首次出现依次为 …{'、'.join(f'[{k}]' for k in seq[max(0, brk - 2):brk + 3])}…）。"
+                 "规范要求按正文中出现的先后顺序连续编号，请调整参考文献的顺序并同步改正文里的序号")
+    missing = [k for k in range(1, rep.ref_count + 1) if k not in first]
+    if missing and first:
+        rep.warn(f"参考文献 {'、'.join(f'[{k}]' for k in missing[:12])}{'…' if len(missing) > 12 else ''} 在正文中没有引用"
+                 "（规范：参考文献采用实引方式）")
+
+
 def content_checks(blocks, rep):
     """规范里对内容本身的要求（字数、数量），只提示不修改。"""
     def chars(pred):
@@ -1831,6 +1937,12 @@ def content_checks(blocks, rep):
                      and not norm("".join(t.text or "" for t in b.el.iter(W("t")))))
     if unnumbered:
         rep.warn(f"有 {unnumbered} 个公式没有编号。规范要求公式按全文顺序编号（1）（2）…，请补上")
+    citation_checks(blocks, rep)
+    for i, b in enumerate(blocks):
+        if b.role == "appendix_heading":
+            nxt = next((x for x in blocks[i + 1:] if x.role != "blank"), None)
+            if nxt is None or nxt.role != "appendix_title":
+                rep.warn(f"{norm(b.text)} 下一行没有附录标题（规范：“附录”二字下一行为附录标题）")
     cjk_punct = sum(len(re.findall(r"[，。；：（）“”、！？]", b.text)) for b in blocks
                     if b.zone == "en_abs" and b.role in ("body", "en_title", "en_keywords"))
     if cjk_punct:

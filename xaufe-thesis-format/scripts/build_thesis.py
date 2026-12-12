@@ -34,6 +34,13 @@ KEYMAP = {"title": "title", "题目": "title", "论文题目": "title", "subtitl
           "date": "date", "完成日期": "date", "keywords": "keywords", "关键词": "keywords",
           "keywords_en": "keywords_en", "英文关键词": "keywords_en"}
 
+# 全角数字、字母（０-９ Ａ-Ｚ ａ-ｚ）改成半角：全角字符排出来是宋体字形，规范要求数字和西文用 Times New Roman
+HALF_ALNUM = str.maketrans({chr(c): chr(c - 0xFEE0) for c in
+                           [*range(0xFF10, 0xFF1A), *range(0xFF21, 0xFF3B), *range(0xFF41, 0xFF5B)]})
+# 行内 HTML：只支持 <sup> <sub>；<br> 去掉，其他标记原样输出并提示
+HTML_BR = re.compile(r"<br\s*/?>", re.I)
+HTML_TAG = re.compile(r"</?([A-Za-z][A-Za-z0-9]*)\b[^<>]*>")
+
 # 行内公式 $…$、斜体 *K* 前面只排除英文字母数字（中文习惯不留空格：“其中$x$为…”“前*K*个”；
 # 用 \w 会把汉字也排除掉，“前*K*个”就不认了）
 TOKEN = re.compile(r"(\*\*.+?\*\*|(?<![\*A-Za-z0-9_])\*[^*\s](?:[^*]*[^*\s])?\*(?!\*)|<sup>.+?</sup>|<sub>.+?</sub>"
@@ -191,6 +198,7 @@ class Builder:
         with open(md_path, encoding="utf-8-sig") as fh:
             self.lines = fh.read().splitlines()
         self.meta, self.footnotes = {}, {}
+        self.used_notes = set()
         self.fig = self.tbl = self.eq = 0
         self.appendix_no = 0
 
@@ -215,6 +223,11 @@ class Builder:
         """普通文字。转义的方括号单独成一个 run，标上 vertAlign=baseline（显示不变）：
         格式引擎改引用上角标时跳过带 vertAlign 的 run，方括号又和数字分在两个 run 里，就不会被当成引用。
         负数的负号改成“−”并和数字连排（见 NEG_NUMBER）。"""
+        half = text.translate(HALF_ALNUM)
+        if half != text:
+            self.rep.count("全角数字、字母改为半角（规范：数字和西文用 Times New Roman）",
+                           sum(a != b for a, b in zip(text, half)))
+            text = half
         text, n = NEG_NUMBER.subn("\u2212" + NO_BREAK, text)
         if n:
             self.rep.count("负数的负号改为减号“−”并与数字连排（避免在负号后断行）", n)
@@ -228,6 +241,13 @@ class Builder:
             p.append(xf.make_run(text[pos:], **fmt))
 
     def inline(self, p, text):
+        text, n = HTML_BR.subn("", text)
+        if n:
+            self.rep.warn("正文里的 <br> 换行已去掉（论文段落内不手动换行；要分段就另起一行写）")
+        for tag in HTML_TAG.findall(re.sub(r"\$[^$]*\$", "", text)):
+            if tag.lower() not in ("sup", "sub"):
+                self.rep.warn(f"正文里有不支持的 HTML 标记 <{tag}>，原样输出了（行内只支持 <sup> <sub>，"
+                              "加粗、斜体用 **…** 和 *…*）")
         pos = 0
         for m in TOKEN.finditer(text):
             if m.start() > pos:
@@ -239,8 +259,10 @@ class Builder:
                 note = self.footnotes.get(tok[2:-1])
                 if note:
                     xf.add_footnote(self.doc, p, note)
+                    self.used_notes.add(tok[2:-1])
                 else:
                     p.append(xf.make_run(tok))
+                    self.rep.warn(f"脚注 {tok} 没有定义，原样留在了正文里：在任意位置单独一行写“{tok}: 脚注文字”")
             elif tok.startswith("$"):
                 self.inline_math(p, tok[1:-1])
             elif tok.startswith("<sup>"):
@@ -258,11 +280,16 @@ class Builder:
         if re.fullmatch(r"[\d.,\s]+", src):   # “$5$”这种更可能是金额，按原文写
             p.append(xf.make_run("$" + src + "$"))
             return
+        unknown = []
         try:
-            p.append(omml.latex_to_omath(src))
+            p.append(omml.latex_to_omath(src, unknown))
         except omml.LatexError as e:
             p.append(omml.fallback_omath(src))
             self.rep.warn(f"行内公式 ${src[:30]}$ 有 LaTeX 写法没认出（{e}），已原样放进 Word 公式，请在 Word 里核对")
+            return
+        if unknown:
+            self.rep.warn(f"行内公式 ${src[:30]}$ 里不认识的命令 {'、'.join(dict.fromkeys(unknown))} 按原文放进了公式，"
+                          "其余照常转换，请在 Word 里核对")
 
     # ── 封面（学校 2027 届封皮模板的版式，见 cover.py）与声明 ──
     def cover(self):
@@ -368,8 +395,12 @@ class Builder:
     def equation(self, text):
         self.eq += 1
         label = f"附录{self.appendix_no}-{self.eq}" if self.appendix_no else str(self.eq)   # 附录公式另行编号
+        unknown = []
         try:
-            math = omml.latex_to_omath_para(text)
+            math = omml.latex_to_omath_para(text, unknown=unknown)
+            if unknown:
+                self.rep.warn(f"公式（{label}）里不认识的命令 {'、'.join(dict.fromkeys(unknown))} 按原文放进了公式，"
+                              "其余照常转换，请在 Word 里核对")
         except omml.LatexError as e:
             math = omml._el("oMathPara")
             math.append(omml.fallback_omath(text))
@@ -539,6 +570,9 @@ class Builder:
                 continue
             self.para("body", re.sub(r"^[-*+]\s+", "", ln))
         close()
+        unused = [k for k in self.footnotes if k not in self.used_notes]
+        if unused:
+            self.rep.warn(f"脚注 {'、'.join(f'[^{k}]' for k in unused)} 定义了但正文里没有用到，没有输出")
         return xf.format_document(self.doc, self.blocks, self.rep)
 
 

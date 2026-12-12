@@ -2,6 +2,7 @@
 """修正已有论文前的预处理：把规范不允许、但又不能只“提示一下”的东西真正处理掉。
 
   accept_revisions(doc)          接受全部修订（插入保留、删除去掉、格式修订定稿），正文、脚注、尾注都处理
+  warn_comments(doc)             原稿里的批注：保留，提醒用户提交前删掉
   endnotes_to_footnotes(doc)     尾注改成脚注（规范：注释采用脚注）
   unwrap_textboxes(doc, blocks)  正文里的浮动文本框：模板说明框删掉；有内容的文本框把内容放回正文
   standalone_textbox_runs(p)     段落里“单独的”文本框（不属于组合图形 / 绘图画布）
@@ -137,6 +138,15 @@ def _accept(root):
     for el in list(root.iter(W("delText"), W("delInstrText"))):
         el.getparent().remove(el)
     return ins, dele, fmt
+
+
+def warn_comments(doc, rep):
+    """批注多是老师的修改意见，不替用户删；提醒提交、打印前删掉（带批注导出 PDF、打印会多出批注栏）。"""
+    n = sum(1 for _ in doc.element.body.iter(W("commentReference")))
+    if n:
+        rep.warn(f"原稿里有 {n} 条批注（如老师的修改意见），已原样保留。处理完、提交或打印前，"
+                 "在 Word 里“审阅 → 删除 → 删除文档中的所有批注”")
+    return n
 
 
 def has_revisions(doc):
