@@ -230,11 +230,35 @@ def is_figure_table(tbl):
 
 
 def figure_table_paras(tbl):
-    """并排图表格里的（图片段落, 图题段落）：第一行是图、第二行是图题。"""
-    rows = tbl.findall(W("tr"))
-    pics = [p for tc in rows[0].findall(W("tc")) for p in tc.findall(W("p"))] if rows else []
-    caps = [p for tr in rows[1:] for tc in tr.findall(W("tc")) for p in tc.findall(W("p"))]
-    return pics, caps
+    """并排图表格里的（图片段落, 图题段落）。本脚本排的是第一行放图、第二行放图题；
+    原稿自己排的可能是别的行列组合，所以按内容分：有图片的是图片段落，有文字的是图题段落。"""
+    paras = [p for tc in tbl.iter(W("tc")) for p in tc.findall(W("p"))]
+    return [p for p in paras if has_image(p)], [p for p in paras if not has_image(p) and norm(para_text(p))]
+
+
+def figure_layout(tbl):
+    """排图用的表格（原稿自己用表格并排的图，或另存为 .doc 后丢了标记的并排图表格）：
+    每段要么只有图片，要么只有图题“图N …”，至少一张图、一个图题，没有别的文字，也没有嵌套表格。"""
+    if is_figure_table(tbl) or tbl.find(".//" + W("tc") + "/" + W("tbl")) is not None:
+        return False
+    pics = caps = 0
+    for tc in tbl.iter(W("tc")):
+        for p in tc.findall(W("p")):
+            t = norm(para_text(p))
+            if has_image(p):
+                if t:
+                    return False
+                pics += 1
+            elif t:
+                m = CAPTION_RE.match(t)
+                if not m or m.group(2) != "图" or m.group(1):
+                    return False
+                caps += 1
+    return pics >= 1 and caps >= 1
+
+
+def is_figure_block(tbl):
+    return is_figure_table(tbl) or figure_layout(tbl)
 
 
 def figure_table(n):
@@ -281,7 +305,25 @@ def figure_table(n):
 
 
 def format_figure_table(tbl, S, keep_rstyles, rep):
-    """并排图表格：图片段落、图题段落套样式；图片按栏宽缩放。"""
+    """并排图表格：图片段落、图题段落套样式；图片按栏宽缩放。
+    原稿自己排的（没有标记）：去掉框线、表格居中，并加上标记，以后再修正、自检都按并排图处理。"""
+    if not is_figure_table(tbl):
+        tblPr = tbl.find(W("tblPr"))
+        if tblPr is None:
+            tblPr = OxmlElement("w:tblPr")
+            tbl.insert(0, tblPr)
+        old = tblPr.find(W("tblBorders"))
+        if old is not None:
+            tblPr.remove(old)
+        borders = OxmlElement("w:tblBorders")
+        for side_name in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            borders.append(_border(side_name, "none"))
+        _insert_ordered(tblPr, borders, TBLPR_ORDER)
+        _set_child(tblPr, "jc", TBLPR_ORDER, val="center")
+        _set_child(tblPr, "tblCaption", TBLPR_ORDER, val=FIG_TABLE_TAG)
+        for tcb in list(tbl.iter(W("tcBorders"))):
+            tcb.getparent().remove(tcb)
+        rep.count("原稿用表格并排的图：去掉框线，图题在各自的图下方居中")
     pics, caps = figure_table_paras(tbl)
     for p in pics:
         tc = p.getparent()
@@ -1017,6 +1059,8 @@ def sequential_numbers(blocks, rep):
             items.append((b.el, b.role))
         elif _is_equation_block(b):
             items += [(p, "equation") for p in _equation_label_paras(b.el)]
+        elif b.kind == "tbl" and is_figure_block(b.el):     # 并排图表格里的图题
+            items += [(p, "fig_caption") for p in figure_table_paras(b.el)[1]]
     def label(el, role):
         t = para_text(el)
         m = CAPTION_RE.match(t) if role != "equation" else re.search(r"[（(](\d+(?:[\.\-－—–]\d+)?)[)）]\s*$", t)
@@ -2107,7 +2151,7 @@ def content_checks(blocks, rep):
                 continue
             if b.role in ("fig_caption", "tbl_caption"):
                 els = [b.el]
-            elif b.kind == "tbl" and is_figure_table(b.el):
+            elif b.kind == "tbl" and is_figure_block(b.el):
                 els = figure_table_paras(b.el)[1]
             else:
                 continue
@@ -2390,7 +2434,7 @@ def format_document(doc, blocks, rep, renumber=True):
                 for cp in b.el.iter(W("p")):
                     reset_ppr(cp, S["equation"], keep=("jc",))
                 rep.count("公式为 Word 公式（显示模式居中），编号（n）靠右")
-            elif is_figure_table(b.el):
+            elif is_figure_block(b.el):
                 format_figure_table(b.el, S, keep_rs, rep)
             elif b.zone not in ("cover", "decl"):
                 nxt = next((x for x in blocks[bi + 1:] if not (x.kind == "p" and (x.role == "blank" or not

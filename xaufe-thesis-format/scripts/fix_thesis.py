@@ -186,7 +186,7 @@ def extract_blocks(doc):
         if el.tag == W("p"):
             blocks.append(xf.Block(el, "p"))
         elif el.tag == W("tbl"):
-            blocks.append(xf.Block(el, "tbl", "fig_tbl" if xf.is_figure_table(el) else "tbl"))
+            blocks.append(xf.Block(el, "tbl", "fig_tbl" if xf.is_figure_block(el) else "tbl"))
         elif el.tag == W("sdt"):
             instr = "".join(t.text or "" for t in el.iter(W("instrText")))
             gallery = el.find(".//" + W("docPartGallery"))
@@ -402,9 +402,11 @@ def detect(doc, blocks, forced=None):
             label, rest = m.group(1), m.group(2)
             if not rest and len(n) <= 8:
                 return "appendix_heading", "“附录”"
+            # “附录1”下一行不带编号的“附录××”（如模板占位字“附录标题”）是这个附录的标题，不是新的附录
+            title_line = not label and pj is not None and blocks[pj].role == "appendix_heading"
             # “附录1表1 …”“附录1图2 …”是附录里的图表题（规范：附录图表编号前加“附录1”），不是附录标题
             if rest and len(norm(rest)) <= 30 and rest[-1] not in END_PUNCT and (label or f.level or f.heading_look) \
-                    and not re.match(r"^[-－]?\s*续?[图表]\s*\d", rest):
+                    and not title_line and not re.match(r"^[-－]?\s*续?[图表]\s*\d", rest):
                 return "appendix_heading", "SPLIT_APPX"
         if c in ("致谢", "谢辞", "致谢词", "鸣谢", "后记") and (zone not in ("cover", "decl", "toc") or zone == "decl" and h1_count):
             return "ack_heading", "“致谢”"

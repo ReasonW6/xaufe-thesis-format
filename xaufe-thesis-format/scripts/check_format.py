@@ -299,6 +299,29 @@ def has_pic(p):
                for e in p.iter() if isinstance(e.tag, str)) or p.find(".//" + W + "object") is not None
 
 
+def fig_table(tbl):
+    """排图用的表格：修正脚本排的并排图（带标记），或原稿自己用表格并排的图（每段要么只有图片，
+    要么只有图题“图N …”，至少一张图、一个图题）。"""
+    cap = tbl.find(W + "tblPr/" + W + "tblCaption")
+    if cap is not None and cap.get(W + "val") == "XufeFigures":
+        return True
+    if tbl.find(".//" + W + "tc/" + W + "tbl") is not None:
+        return False
+    pics = caps = 0
+    for p in (p for tc in tbl.iter(W + "tc") for p in tc.findall(W + "p")):
+        t = norm(text_of(p))
+        if has_pic(p):
+            if t:
+                return False
+            pics += 1
+        elif t:
+            m = CAPTION.match(t)
+            if not m or m.group(3) != "图" or m.group(2):
+                return False
+            caps += 1
+    return pics >= 1 and caps >= 1
+
+
 MONO = re.compile(r"consolas|courier|menlo|monaco|mono\b|source code|fira code|cascadia|lucida console|"
                   r"inconsolata|等宽", re.I)
 
@@ -636,20 +659,18 @@ def check(path, pdf=None, orig=None):
                         elif not re.search(r"[（(](附录\d+-)?\d+[)）]", lt):
                             c.bad(where + "公式", "没有编号（规范：公式按全文顺序编号（1）（2）…，放在右边行末）")
                 continue
-            if cap is not None and cap.get(W + "val") == "XufeFigures":   # 并排的图（各自有图题）
-                rows = el.findall(W + "tr")
-                for p in (p for tc in rows[0].findall(W + "tc") for p in tc.findall(W + "p")) if rows else ():
-                    if has_pic(p):
-                        c.counts["图片"] += 1
-                wide = sum(int(e.get("cx", 0)) for e in el.iter(q("wp:extent"))) / 360000
+            if fig_table(el):   # 并排的图（各自有图题）
+                paras = [p for tc in el.iter(W + "tc") for p in tc.findall(W + "p")]
+                c.counts["图片"] += sum(1 for p in paras if has_pic(p))
+                wide = max([sum(int(e.get("cx", 0)) for e in tr.iter(q("wp:extent")))
+                            for tr in el.findall(W + "tr")] or [0]) / 360000   # 同一行里的图合起来的宽度
                 if wide > 15.8 + 0.05:
                     c.bad(where + "并排图", f"并排的图合起来宽 {wide:.1f}cm，超出版心宽 15.8cm")
-                for tr in rows[1:]:
-                    for p in tr.iter(W + "p"):
-                        if norm(text_of(p)):
-                            c.counts["图题"] += 1
-                            c.check_font(p, f"[{z}]“{norm(text_of(p))[:14]}”", HEI, TNR, 10.5)
-                            c.check_para(p, f"[{z}]“{norm(text_of(p))[:14]}”", jc="center")
+                for p in paras:
+                    if not has_pic(p) and norm(text_of(p)):
+                        c.counts["图题"] += 1
+                        c.check_font(p, f"[{z}]“{norm(text_of(p))[:14]}”", HEI, TNR, 10.5)
+                        c.check_para(p, f"[{z}]“{norm(text_of(p))[:14]}”", jc="center")
                 continue
             c.counts["表格"] += 1
             mono = any(re.search(r"consolas|courier|mono", rf.get(W + "ascii", "") or "", re.I)
@@ -906,8 +927,7 @@ def check(path, pdf=None, orig=None):
                         and not INTERVAL_NEAR.search(fs[max(0, m.start() - 8):m.start()]):
                     plain_cites.append((cited_numbers(m.group(0)), fs[max(0, m.start() - 12):m.end()]))
             sname = d.style_name(d.pstyle(p))
-            fig_tbl = kind == "tbl" and (el.find(W + "tblPr/" + W + "tblCaption") is not None and el.find(
-                W + "tblPr/" + W + "tblCaption").get(W + "val") == "XufeFigures")
+            fig_tbl = kind == "tbl" and fig_table(el)
             cm = CAPTION.match(pt.strip()) if kind == "p" or fig_tbl else None
             if cm and ("caption" in sname or "题注" in sname or len(norm(pt)) <= 60 and not norm(pt).endswith("。")):
                 if not cm.group(2):         # 续表沿用原表的编号
