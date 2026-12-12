@@ -17,7 +17,7 @@ from docx.shared import Pt
 from docx.text.paragraph import Paragraph
 
 import xufe_format as xf
-from xufe_format import HEI, SONG, TNR, W, norm
+from xufe_format import HEI, SONG, W, norm
 
 LOGO = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "xufe-logo.png")
 
@@ -177,8 +177,11 @@ def build(doc, meta):
     out.append((_table(rows, TITLE_IND, (TITLE_LABEL_W, TITLE_W)), "tbl", "tbl"))
     out.append((_para(line=ROW, rule="exact"), "p", "cover"))
 
-    info_font = (SONG, TNR, 16, False)
+    info_font = (SONG, SONG, 16, False)    # 规范：“三号宋体”，学号、班级里的数字也用宋体
     values = [(meta.get(k) or "").strip() for k, _ in INFO_FIELDS]
+    # 两个字的姓名中间空一格，和三个字的姓名一样宽
+    values = [v[0] + "　" + v[1] if k in ("author", "advisor") and re.fullmatch(r"[一-鿿]{2}", v) else v
+              for (k, _), v in zip(INFO_FIELDS, values)]
     room = xf.TEXT_WIDTH - INFO_IND - INFO_LABEL_W
     width = min(room, max([INFO_W] + [_width_twips(v, 16) + 160 for v in values]))
     rows = [(label, info_font, v, info_font, True) for (_, label), v in zip(INFO_FIELDS, values)]
@@ -187,7 +190,7 @@ def build(doc, meta):
 
     date = _para("center", line=ROW, rule="exact", before=DATE_BEFORE)
     date.append(_font_run(xf.make_run("完成日期"), HEI, HEI, 18, False))
-    date.append(_font_run(xf.make_run("：" + ((meta.get("date") or "").strip() or BLANK_DATE)), SONG, TNR, 18, True))
+    date.append(_font_run(xf.make_run("：" + ((meta.get("date") or "").strip() or BLANK_DATE)), SONG, SONG, 18, True))
     out.append((date, "p", "cover"))
     return out
 

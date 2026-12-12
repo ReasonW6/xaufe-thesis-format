@@ -39,6 +39,7 @@ HALF_ALNUM = str.maketrans({chr(c): chr(c - 0xFEE0) for c in
                            [*range(0xFF10, 0xFF1A), *range(0xFF21, 0xFF3B), *range(0xFF41, 0xFF5B)]})
 # 行内 HTML：只支持 <sup> <sub>；<br> 去掉，其他标记原样输出并提示
 HTML_BR = re.compile(r"<br\s*/?>", re.I)
+IMAGE = re.compile(r"!\[(.*?)\]\((.+?)\)(?:\{\s*width\s*=\s*([\d.]+)\s*cm\s*\})?")
 HTML_TAG = re.compile(r"</?([A-Za-z][A-Za-z0-9]*)\b[^<>]*>")
 
 # 行内公式 $…$、斜体 *K* 前面只排除英文字母数字（中文习惯不留空格：“其中$x$为…”“前*K*个”；
@@ -93,7 +94,9 @@ def _fit(texts, k, lo, hi):
 
 def column_widths(rows, ncols, total=None):
     total = total or xf.TEXT_WIDTH
-    cols = [[_MARKUP.sub("", row[k]) if k < len(row) else "" for row in rows] for k in range(ncols)]
+    # 单元格里用 <br> 换行的，每一行分开算宽度
+    cols = [[_MARKUP.sub("", piece) for row in rows for piece in HTML_BR.split(row[k] if k < len(row) else "")]
+            for k in range(ncols)]
     want = [max(_text_width(t) for t in c) + CELL_PAD for c in cols]
     need = [max([_text_width(p) for t in c for p in _PIECE.findall(t) if not p.isspace()], default=0) + CELL_PAD
             for c in cols]
@@ -303,30 +306,67 @@ class Builder:
         self.para("decl_title", "本科毕业论文（设计）独创性及知识产权声明", inline=False)
         for t in xf.DECLARATION:
             self.para("decl_body", t, inline=False)
-        for _ in range(4):
+        for _ in range(5):
             self.para("blank")
         for t in xf.decl_sign_lines():
             xf.decl_sign_layout(self.para("decl_sign", t, inline=False))
 
     # ── 正文各类块 ──
-    def figure(self, caption, path, width):
-        full = path if os.path.isabs(path) else os.path.join(self.base, path)
+    def figure(self, caption, images):
+        """images：[(路径, 宽度cm 或 None)]。多张图排在同一段里左右并排，共用下面一个图题。"""
         self.fig += 1
         prefix = f"附录{self.appendix_no}" if self.appendix_no else ""
         label = f"{prefix}图{self.fig}"
-        if not os.path.exists(full):
+        missing = [path for path, _ in images
+                   if not os.path.exists(path if os.path.isabs(path) else os.path.join(self.base, path))]
+        for path in missing:
             self.rep.warn(f"找不到图片文件：{path}，已用文字占位")
-            self.para("body", f"【此处缺少图片：{path}】", inline=False)
+        if missing:
+            self.para("body", f"【此处缺少图片：{'、'.join(missing)}】", inline=False)
         else:
             p = self.para("figure")
-            run = Paragraph(p, self.doc._body).add_run()
-            shape = run.add_picture(full, width=Cm(width)) if width else run.add_picture(full)
-            limit = Cm(14)
-            if shape.width > limit:
-                shape.height = int(shape.height * limit / shape.width)
-                shape.width = limit
-            self.check_figure_size(label, full, shape.width / 360000)
+            para = Paragraph(p, self.doc._body)
+            shapes = []
+            for k, (path, width) in enumerate(images):
+                full = path if os.path.isabs(path) else os.path.join(self.base, path)
+                if k:
+                    para.add_run("\u3000\u3000")   # 并排的图之间空两个字（= xf.SIDE_GAP）
+                run = para.add_run()
+                shape = run.add_picture(full, width=Cm(width)) if width else run.add_picture(full)
+                shapes.append((full, shape, width))
+            total = sum(sh.width for _, sh, _ in shapes)
+            room = Twips(xf.TEXT_WIDTH - xf.SIDE_GAP * (len(images) - 1))
+            if total > room:                # 不写宽度的图最宽到版心；并排的几张合起来不超过版心
+                f = room / total
+                for _, sh, _ in shapes:
+                    sh.height, sh.width = int(sh.height * f), int(sh.width * f)
+            for full, sh, _ in shapes:
+                self.check_figure_size(label, full, sh.width / 360000)
         self.para("fig_caption", f"{label} {caption}".rstrip(), inline=False)
+
+    def figure_row(self, spec):
+        """spec：[(图题, 路径, 宽度cm 或 None)]。几张图左右并排、各自有图题：放进无框线表格（xf.figure_table），
+        图在上一行、图题在下一行，各自编号。"""
+        missing = [path for _, path, _ in spec
+                   if not os.path.exists(path if os.path.isabs(path) else os.path.join(self.base, path))]
+        if missing:   # 缺图时退回逐张排
+            for caption, path, width in spec:
+                self.figure(caption, [(path, width)])
+            return
+        tbl, pics, caps = xf.figure_table(len(spec))
+        self.add(tbl, "tbl", "fig_tbl")
+        room = Twips(xf.TEXT_WIDTH // len(spec) - 2 * xf.CELL_MARGIN)
+        prefix = f"附录{self.appendix_no}" if self.appendix_no else ""
+        for (caption, path, width), pic, cap in zip(spec, pics, caps):
+            self.fig += 1
+            label = f"{prefix}图{self.fig}"
+            full = path if os.path.isabs(path) else os.path.join(self.base, path)
+            run = Paragraph(pic, self.doc._body).add_run()
+            shape = run.add_picture(full, width=Cm(width)) if width else run.add_picture(full)
+            if shape.width > room:
+                shape.height, shape.width = int(shape.height * room / shape.width), room
+            self.check_figure_size(label, full, shape.width / 360000)
+            cap.append(xf.make_run(f"{label} {caption}".rstrip()))
 
     def check_figure_size(self, label, path, inserted_cm):
         """规范要求图中文字五号：图要按原尺寸插入，纸面字号才等于出图时设的字号。
@@ -386,7 +426,13 @@ class Builder:
         self.blocks.append(xf.Block(tbl._tbl, "tbl", "tbl"))
         for tr, row in zip(tbl._tbl.findall(W("tr")), rows):
             for tc, text in zip(tr.findall(W("tc")), row):
-                self.inline(tc.find(W("p")), text)
+                p = tc.find(W("p"))
+                for k, piece in enumerate(HTML_BR.split(text)):   # 单元格里的 <br>：格内换行
+                    if k:
+                        r = OxmlElement("w:r")
+                        r.append(OxmlElement("w:br"))
+                        p.append(r)
+                    self.inline(p, piece.strip())
         for col, w in zip(tbl.columns, column_widths(rows, ncols)):
             col.width = Twips(w)
             for cell in col.cells:
@@ -531,9 +577,19 @@ class Builder:
             if sec == "refs":
                 self.para("ref_item", re.sub(r"^[-*+]\s+", "", ln), inline=False)
                 continue
-            img = re.match(r"^!\[(.*?)\]\((.+?)\)(?:\{\s*width\s*=\s*([\d.]+)\s*cm\s*\})?$", ln)
-            if img:
-                self.figure(img.group(1), img.group(2).strip(), float(img.group(3)) if img.group(3) else None)
+            imgs = list(IMAGE.finditer(ln))
+            if imgs and not IMAGE.sub("", ln).strip():
+                # 一行写几张图就左右并排：每张都写了图题 → 各自编号、图题在各自下方；
+                # 只有第一张写了图题 → 共用这一个图题
+                spec = [(m.group(1).strip(), m.group(2).strip(), float(m.group(3)) if m.group(3) else None)
+                        for m in imgs]
+                if len(spec) > 1 and all(c for c, _, _ in spec):
+                    self.figure_row(spec)
+                else:
+                    if sum(1 for c, _, _ in spec if c) > 1:
+                        self.rep.warn(f"一行里的 {len(spec)} 张图只有部分写了图题，按共用一个图题“{spec[0][0]}”排"
+                                      "（要各自有图题，就每张都写上）")
+                    self.figure(next((c for c, _, _ in spec if c), ""), [(p_, w_) for _, p_, w_ in spec])
                 continue
             cap = re.match(r"^(?:表|Table)\s*[:：]\s*(.*)$", ln, re.I)
             j = skip_blank(lines, i)

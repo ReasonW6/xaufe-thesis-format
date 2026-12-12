@@ -145,7 +145,7 @@ ax.set_xlabel("时间/s"); ax.set_ylabel("客流量/人次")   # 量符号/单�
 fig.savefig("fig.png", dpi=300)                     # 不要 bbox_inches="tight"，它会改掉出图尺寸
 ```
 
-Markdown 里写 `![图题](fig.png){width=12cm}`，`{width=}` 等于出图宽度（图片原生宽度 = 像素 ÷ DPI）。图宽不要超过 14cm（版心宽 15.8cm，脚本会把更宽的图缩到 14cm，缩了字号就不对了）。Linux / macOS 上没有 SimSun 时换成系统里的宋体（如 Songti SC、Noto Serif CJK SC）。构建报告会对插入宽度与图片原生宽度（按图片记录的 DPI 算，没记录 DPI 的跳过）相差 10% 以上的图给出提醒：数据图、示意图就按插入宽度重新出图；截图这类没法重画的可以不管，交付时说明一下。
+Markdown 里写 `![图题](fig.png){width=12cm}`，`{width=}` 等于出图宽度（图片原生宽度 = 像素 ÷ DPI）。图宽不要超过版心宽 15.8cm（脚本会把更宽的图缩到版心宽，缩了字号就不对了）。两张图要左右并排时写在同一行（见 `references/content-format.md`），出图宽度按每张约 7.5cm 算。Linux / macOS 上没有 SimSun 时换成系统里的宋体（如 Songti SC、Noto Serif CJK SC）。构建报告会对插入宽度与图片原生宽度（按图片记录的 DPI 算，没记录 DPI 的跳过）相差 10% 以上的图给出提醒：数据图、示意图就按插入宽度重新出图；截图这类没法重画的可以不管，交付时说明一下。
 
 ## 任务三：空白模板
 

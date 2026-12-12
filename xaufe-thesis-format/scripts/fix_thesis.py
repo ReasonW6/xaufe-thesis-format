@@ -186,7 +186,7 @@ def extract_blocks(doc):
         if el.tag == W("p"):
             blocks.append(xf.Block(el, "p"))
         elif el.tag == W("tbl"):
-            blocks.append(xf.Block(el, "tbl", "tbl"))
+            blocks.append(xf.Block(el, "tbl", "fig_tbl" if xf.is_figure_table(el) else "tbl"))
         elif el.tag == W("sdt"):
             instr = "".join(t.text or "" for t in el.iter(W("instrText")))
             gallery = el.find(".//" + W("docPartGallery"))
@@ -717,7 +717,7 @@ def add_declaration(blocks, rep):
         return blocks
     xf.compute_zones(blocks)
     lines = [("decl_title", "西安财经大学"), ("decl_title", "本科毕业论文（设计）独创性及知识产权声明")]
-    lines += [("decl_body", t) for t in xf.DECLARATION] + [("blank", "")] * 4
+    lines += [("decl_body", t) for t in xf.DECLARATION] + [("blank", "")] * 5
     lines += [("decl_sign", t) for t in xf.decl_sign_lines()]   # 专业、学号留给本人填写
     k = next((i for i, b in enumerate(blocks) if b.zone != "cover"), len(blocks))
     anchor = blocks[k].el if k < len(blocks) else blocks[-1].el.getparent().find(W("sectPr"))
@@ -756,7 +756,7 @@ def _sign_value(key, v):
 
 
 def normalize_decl_sign(blocks, rep):
-    """声明页签名区统一成 2027 届封皮模板的写法（签名、专业、学号、日期四行左对齐放在右侧）。
+    """声明页签名区统一成 2027 届封皮模板的文字（签名、专业、学号、日期四行，在页面右侧右对齐）。
     按项读：每行一项、每项都认得出时才改；本人已经填的签名、专业、学号、日期照搬，模板占位字当空。
     一行里写了好几项（如“作者签名：　日期：”）或有认不出的行时保持原样。"""
     signs = [b for b in blocks if b.role == "decl_sign"]
@@ -800,7 +800,7 @@ def normalize_decl_sign(blocks, rep):
             nb = xf.Block(p, "p", "decl_sign")
             blocks.insert(k, nb)
             signs.append(nb)
-    rep.count("声明页签名区统一成学校封皮模板的写法（签名、专业、学号、日期四行左对齐放在右侧，已填的内容照搬）")
+    rep.count("声明页签名区统一成学校封皮模板的写法（签名、专业、学号、日期四行，在页面右侧右对齐，已填的内容照搬）")
 
 
 def relocate_captions(blocks, rep):

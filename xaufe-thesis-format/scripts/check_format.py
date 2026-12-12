@@ -636,6 +636,21 @@ def check(path, pdf=None, orig=None):
                         elif not re.search(r"[（(](附录\d+-)?\d+[)）]", lt):
                             c.bad(where + "公式", "没有编号（规范：公式按全文顺序编号（1）（2）…，放在右边行末）")
                 continue
+            if cap is not None and cap.get(W + "val") == "XufeFigures":   # 并排的图（各自有图题）
+                rows = el.findall(W + "tr")
+                for p in (p for tc in rows[0].findall(W + "tc") for p in tc.findall(W + "p")) if rows else ():
+                    if has_pic(p):
+                        c.counts["图片"] += 1
+                wide = sum(int(e.get("cx", 0)) for e in el.iter(q("wp:extent"))) / 360000
+                if wide > 15.8 + 0.05:
+                    c.bad(where + "并排图", f"并排的图合起来宽 {wide:.1f}cm，超出版心宽 15.8cm")
+                for tr in rows[1:]:
+                    for p in tr.iter(W + "p"):
+                        if norm(text_of(p)):
+                            c.counts["图题"] += 1
+                            c.check_font(p, f"[{z}]“{norm(text_of(p))[:14]}”", HEI, TNR, 10.5)
+                            c.check_para(p, f"[{z}]“{norm(text_of(p))[:14]}”", jc="center")
+                continue
             c.counts["表格"] += 1
             mono = any(re.search(r"consolas|courier|mono", rf.get(W + "ascii", "") or "", re.I)
                        for rf in el.iter(W + "rFonts"))
@@ -744,10 +759,10 @@ def check(path, pdf=None, orig=None):
                     if re.match(r"^\d", t.strip()) else None
                 c.counts[f"h{lv}"] += 1
                 if lv == 1:
-                    c.check_font(el, where, HEI, TNR, 15, bold=False)
+                    c.check_font(el, where, HEI, HEI, 15, bold=False)   # 规范：一级标题“黑体”，编号数字也是黑体
                     c.check_para(el, where, jc=["left", "both"], line=600, rule="auto", first=0)
                 elif lv == 2:
-                    c.check_font(el, where, HEI, TNR, 14, bold=False)
+                    c.check_font(el, where, HEI, HEI, 14, bold=False)
                     c.check_para(el, where, jc=["left", "both"], line=480, rule="auto", first=0)
                 elif lv == 3:
                     c.check_font(el, where, SONG, TNR, 12, bold=True)
@@ -891,7 +906,9 @@ def check(path, pdf=None, orig=None):
                         and not INTERVAL_NEAR.search(fs[max(0, m.start() - 8):m.start()]):
                     plain_cites.append((cited_numbers(m.group(0)), fs[max(0, m.start() - 12):m.end()]))
             sname = d.style_name(d.pstyle(p))
-            cm = CAPTION.match(pt.strip()) if kind == "p" else None
+            fig_tbl = kind == "tbl" and (el.find(W + "tblPr/" + W + "tblCaption") is not None and el.find(
+                W + "tblPr/" + W + "tblCaption").get(W + "val") == "XufeFigures")
+            cm = CAPTION.match(pt.strip()) if kind == "p" or fig_tbl else None
             if cm and ("caption" in sname or "题注" in sname or len(norm(pt)) <= 60 and not norm(pt).endswith("。")):
                 if not cm.group(2):         # 续表沿用原表的编号
                     captions.append((i, (cm.group(1) or "", cm.group(3), int(cm.group(4)))))

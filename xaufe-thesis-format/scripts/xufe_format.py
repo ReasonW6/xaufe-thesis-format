@@ -26,7 +26,8 @@ def W(tag):
 SONG, HEI, TNR = "宋体", "黑体", "Times New Roman"
 
 # 页面：A4 纵向；上下 2.54cm，左 3cm，右 2.2cm（单位 twips，1cm = 567）
-PAGE = dict(w=11906, h=16838, top=1440, bottom=1440, left=1701, right=1247, header=851, footer=851)
+# 页脚距边界 1.75cm（WPS 默认值）：页码基线离纸底约 1.9cm
+PAGE = dict(w=11906, h=16838, top=1440, bottom=1440, left=1701, right=1247, header=851, footer=992)
 TEXT_WIDTH = PAGE["w"] - PAGE["left"] - PAGE["right"]
 
 # 元素在 pPr / rPr / tcPr / tblPr 中的合法顺序（顺序错了 Word 可能报文件损坏）
@@ -218,6 +219,81 @@ EQ_TABLE_TAG = "XufeEquation"   # 公式表格的标记（w:tblCaption），自�
 def is_equation_table(tbl):
     cap = tbl.find(W("tblPr") + "/" + W("tblCaption"))
     return cap is not None and cap.get(W("val")) == EQ_TABLE_TAG
+
+
+FIG_TABLE_TAG = "XufeFigures"   # 并排的图（各自有图题）用的无框线表格的标记
+
+
+def is_figure_table(tbl):
+    cap = tbl.find(W("tblPr") + "/" + W("tblCaption"))
+    return cap is not None and cap.get(W("val")) == FIG_TABLE_TAG
+
+
+def figure_table_paras(tbl):
+    """并排图表格里的（图片段落, 图题段落）：第一行是图、第二行是图题。"""
+    rows = tbl.findall(W("tr"))
+    pics = [p for tc in rows[0].findall(W("tc")) for p in tc.findall(W("p"))] if rows else []
+    caps = [p for tr in rows[1:] for tc in tr.findall(W("tc")) for p in tc.findall(W("p"))]
+    return pics, caps
+
+
+def figure_table(n):
+    """并排的 n 张图、各自有图题：无框线表格，版心等分成 n 栏，第一行放图（底端对齐），第二行放图题。
+    返回 (表格, [图片段落], [图题段落])，段落格式由格式引擎套样式。"""
+    w = TEXT_WIDTH // n
+    tbl = OxmlElement("w:tbl")
+    tblPr = OxmlElement("w:tblPr")
+    tbl.append(tblPr)
+    _set_child(tblPr, "tblW", TBLPR_ORDER, w=w * n, type="dxa")
+    _set_child(tblPr, "jc", TBLPR_ORDER, val="center")
+    borders = OxmlElement("w:tblBorders")
+    for side_name in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        borders.append(_border(side_name, "none"))
+    _insert_ordered(tblPr, borders, TBLPR_ORDER)
+    _set_child(tblPr, "tblLayout", TBLPR_ORDER, type="fixed")
+    _set_child(tblPr, "tblLook", TBLPR_ORDER, val="0000", firstRow="0", lastRow="0", firstColumn="0",
+               lastColumn="0", noHBand="1", noVBand="1")
+    _set_child(tblPr, "tblCaption", TBLPR_ORDER, val=FIG_TABLE_TAG)
+    grid = OxmlElement("w:tblGrid")
+    for _ in range(n):
+        gc = OxmlElement("w:gridCol")
+        gc.set(W("w"), str(w))
+        grid.append(gc)
+    tbl.append(grid)
+    out = ([], [])
+    for r in range(2):
+        tr = OxmlElement("w:tr")
+        trPr = OxmlElement("w:trPr")
+        trPr.append(OxmlElement("w:cantSplit"))
+        tr.append(trPr)
+        tbl.append(tr)
+        for _ in range(n):
+            tc = OxmlElement("w:tc")
+            tcPr = OxmlElement("w:tcPr")
+            _set_child(tcPr, "tcW", TCPR_ORDER, w=w, type="dxa")
+            _set_child(tcPr, "vAlign", TCPR_ORDER, val="bottom" if r == 0 else "top")
+            tc.append(tcPr)
+            p = OxmlElement("w:p")
+            tc.append(p)
+            tr.append(tc)
+            out[r].append(p)
+    return tbl, out[0], out[1]
+
+
+def format_figure_table(tbl, S, keep_rstyles, rep):
+    """并排图表格：图片段落、图题段落套样式；图片按栏宽缩放。"""
+    pics, caps = figure_table_paras(tbl)
+    for p in pics:
+        tc = p.getparent()
+        tcw = tc.find(W("tcPr") + "/" + W("tcW"))
+        reset_ppr(p, S["figure"])
+        set_ppr(p, "keepNext")        # 图与下一行的图题不分页
+        if tcw is not None and tcw.get(W("w"), "").isdigit():
+            fit_images(p, rep, limit=int(tcw.get(W("w"))) - 2 * CELL_MARGIN)
+    for p in caps:
+        reset_ppr(p, S["caption"])
+        clean_runs(p, keep_rstyles, bold="drop")
+    rep.count("并排的图（各自有图题）：无框线表格，图在上、图题在各自的图下方居中")
 
 
 def equation_table(math_para, label, style_id):
@@ -561,7 +637,8 @@ def _rpr_xml(east=None, latin=None, size=None, bold=None):
 
 
 def _ppr_xml(jc=None, line=None, rule=None, before=None, after=None, before_lines=None, after_lines=None,
-             first_chars=None, left_chars=None, keep_next=False, outline=None, tabs=None, snap=None):
+             first_chars=None, left_chars=None, keep_next=False, outline=None, tabs=None, snap=None,
+             left=None, hanging=None):
     pPr = OxmlElement("w:pPr")
     if keep_next:
         pPr.append(OxmlElement("w:keepNext"))
@@ -592,10 +669,14 @@ def _ppr_xml(jc=None, line=None, rule=None, before=None, after=None, before_line
         sp.set(W("lineRule"), rule or "auto")
     pPr.append(sp)
     ind = OxmlElement("w:ind")
-    ind.set(W("left"), str(int((left_chars or 0) * 2.4)))
+    ind.set(W("left"), str(left if left is not None else int((left_chars or 0) * 2.4)))
     ind.set(W("leftChars"), str(left_chars or 0))
-    ind.set(W("firstLine"), str(int((first_chars or 0) * 2.4)))
-    ind.set(W("firstLineChars"), str(first_chars or 0))
+    if hanging:
+        ind.set(W("hanging"), str(hanging))
+        ind.set(W("hangingChars"), "0")
+    else:
+        ind.set(W("firstLine"), str(int((first_chars or 0) * 2.4)))
+        ind.set(W("firstLineChars"), str(first_chars or 0))
     pPr.append(ind)
     el = OxmlElement("w:jc")
     el.set(W("val"), jc or "both")
@@ -609,16 +690,22 @@ def _ppr_xml(jc=None, line=None, rule=None, before=None, after=None, before_line
 
 EXACT20 = dict(line=400, rule="exact")   # 固定值 20 磅
 SINGLE = dict(line=240, rule="auto")     # 单倍行距
+REF_HANG = 420                           # 参考文献悬挂缩进：两个五号字，“[n]”后接制表符
+TOC_STEP = 420                           # 目录每级缩进：两个五号字（Word / WPS 目录的默认缩进）
+DENGXIAN = "等线"
 
 # key: (样式名, 新建时的 styleId, 段落属性, 字符属性)。全部基于 Normal。
 STYLE_DEFS = {
-    "normal":   ("Normal", "Normal", dict(jc="both", **EXACT20), dict(east=SONG, latin=TNR, size=12)),
+    # 文档网格（每行 15.6 磅，见 _sect_xml）只让标题对齐：Normal 不对齐网格，其余样式继承它
+    "normal":   ("Normal", "Normal", dict(jc="both", snap=False, **EXACT20), dict(east=SONG, latin=TNR, size=12)),
     "body":     ("论文正文", "XufeBody", dict(jc="both", first_chars=200, **EXACT20), {}),
-    "h1":       ("heading 1", "Heading1", dict(jc="left", line=600, keep_next=True, outline=0),
-                 dict(east=HEI, latin=TNR, size=15, bold=False)),
-    "h2":       ("heading 2", "Heading2", dict(jc="left", line=480, keep_next=True, outline=1),
-                 dict(east=HEI, latin=TNR, size=14, bold=False)),
-    "h3":       ("heading 3", "Heading3", dict(jc="left", line=360, keep_next=True, outline=2),
+    # 标题的 2.5 / 2 / 1.5 倍行距对齐文档网格：行高 = 倍数 × 15.6 磅、文字在行内居中，标题上下空白大致相等
+    # （不对齐网格时 Word 把多出的行距全放在文字下方，标题贴着上一段）。一、二级标题规范写“黑体”，编号数字也用黑体
+    "h1":       ("heading 1", "Heading1", dict(jc="left", line=600, keep_next=True, outline=0, snap=True),
+                 dict(east=HEI, latin=HEI, size=15, bold=False)),
+    "h2":       ("heading 2", "Heading2", dict(jc="left", line=480, keep_next=True, outline=1, snap=True),
+                 dict(east=HEI, latin=HEI, size=14, bold=False)),
+    "h3":       ("heading 3", "Heading3", dict(jc="left", line=360, keep_next=True, outline=2, snap=True),
                  dict(east=SONG, latin=TNR, size=12, bold=True)),
     "title":    ("论文题目", "XufeTitle", dict(jc="center", **SINGLE),
                  dict(east=HEI, latin=TNR, size=16, bold=True)),
@@ -629,11 +716,13 @@ STYLE_DEFS = {
                  dict(jc="center", before=400, after=400, before_lines=100, after_lines=100, **EXACT20),
                  dict(east=HEI, latin=TNR, size=16)),
     "toc1":     ("toc 1", "TOC1", dict(jc="both", tabs=[("right", TEXT_WIDTH, "dot")], **EXACT20), {}),
-    "toc2":     ("toc 2", "TOC2", dict(jc="both", left_chars=200, tabs=[("right", TEXT_WIDTH, "dot")], **EXACT20), {}),
-    "toc3":     ("toc 3", "TOC3", dict(jc="both", left_chars=400, tabs=[("right", TEXT_WIDTH, "dot")], **EXACT20), {}),
+    "toc2":     ("toc 2", "TOC2", dict(jc="both", left=TOC_STEP, tabs=[("right", TEXT_WIDTH, "dot")], **EXACT20), {}),
+    "toc3":     ("toc 3", "TOC3", dict(jc="both", left=2 * TOC_STEP, tabs=[("right", TEXT_WIDTH, "dot")], **EXACT20),
+                 {}),
     "figure":   ("图片", "XufeFigure", dict(jc="center", keep_next=True, **SINGLE), {}),
     "caption":  ("caption", "Caption", dict(jc="center", **EXACT20), dict(east=HEI, latin=TNR, size=10.5)),
-    "tbl_text": ("表格文字", "XufeTableText", dict(jc="center", snap=False, **SINGLE), dict(size=10.5)),
+    # 表内行高最小 15.6 磅（五号字单倍行距对齐 15.6 磅网格时的行高）；内容高的行照样撑开
+    "tbl_text": ("表格文字", "XufeTableText", dict(jc="center", snap=False, line=312, rule="atLeast"), dict(size=10.5)),
     "tbl_note": ("表注", "XufeTableNote", dict(jc="left", **SINGLE), dict(size=9)),
     "equation": ("公式", "XufeEquation",
                  dict(jc="left", tabs=[("center", TEXT_WIDTH // 2, None), ("right", TEXT_WIDTH, None)], **SINGLE), {}),
@@ -643,14 +732,16 @@ STYLE_DEFS = {
                  dict(east=HEI, latin=TNR, size=16)),
     "app_title": ("附录题目", "XufeAppendixTitle", dict(jc="center", **SINGLE), dict(east=HEI, latin=TNR, size=16)),
     # 附录内的小标题：规范未规定，按正文字号加粗、不进目录
-    "app_sub":  ("附录小标题", "XufeAppendixSub", dict(jc="left", line=360, keep_next=True),
+    "app_sub":  ("附录小标题", "XufeAppendixSub", dict(jc="left", line=360, keep_next=True, snap=True),
                  dict(east=SONG, latin=TNR, size=12, bold=True)),
-    "ref":      ("参考文献条目", "XufeReference", dict(jc="left", **EXACT20), dict(size=10.5)),
+    "ref":      ("参考文献条目", "XufeReference",
+                 dict(jc="left", left=REF_HANG, hanging=REF_HANG, tabs=[("left", REF_HANG, None)], **EXACT20),
+                 dict(size=10.5)),
     "decl":     ("声明标题", "XufeDeclTitle", dict(jc="center", line=360), dict(east=SONG, latin=TNR, size=22, bold=True)),
-    # 声明正文：规范只要求小四宋体（“具体样式见模版”），行距照 2027 届封皮模板用 1.4 倍
-    "decl_body": ("声明正文", "XufeDeclBody", dict(jc="both", first_chars=200, line=336), {}),
+    # 声明正文：小四宋体；行距按规范“页面设置”的全文要求用固定值 20 磅（2027 届封皮模板是 1.4 倍，以规范为准）
+    "decl_body": ("声明正文", "XufeDeclBody", dict(jc="both", first_chars=200, **EXACT20), {}),
     "footnote": ("footnote text", "FootnoteText", dict(jc="left", first_chars=200, snap=False, **SINGLE), dict(size=9)),
-    "footer":   ("footer", "Footer", dict(jc="center", snap=False, **SINGLE), dict(size=9)),
+    "footer":   ("footer", "Footer", dict(jc="center", snap=False, **SINGLE), dict(east=DENGXIAN, latin=DENGXIAN, size=9)),
     "header":   ("header", "Header", dict(jc="center", snap=False, **SINGLE), dict(size=9)),
 }
 
@@ -1046,7 +1137,9 @@ def rebuild_keywords(b, english, rep):
     parts = [x.strip() for x in re.split(r"[;；,，、]" if not english else r"[;；,，]", body) if x.strip()]
     if not english and len(parts) == 1:   # 中文关键词只用空格隔开的写法
         parts = body.split()
-    label = "Key Words: " if english else "关键词："
+    if english:
+        parts = [title_case(x) for x in parts]
+    label = "Key Words:" if english else "关键词："
     content = (", " if english else "；").join(parts)
     for child in list(p):
         # 锚定在这段上的文本框（模板批注之类）保留，只重写文字
@@ -1054,12 +1147,50 @@ def rebuild_keywords(b, english, rep):
                 etree.QName(c).localname in ("drawing", "pict", "AlternateContent") for c in child)):
             p.remove(child)
     p.append(make_run(label, bold=True))
+    if english:     # 标签后用制表符：悬挂缩进处就是第一个关键词的起点
+        p.append(tab_run())
     p.append(make_run(content))
-    if label + content != old:
+    if (label + " " if english else label) + content != old:
         rep.count("英文关键词行规范化（Key Words 加粗、逗号分隔、末尾无标点）" if english
                   else "中文关键词行规范化（“关键词”加粗、分号分隔、末尾无标点）")
     if not 3 <= len(parts) <= 5:
         rep.warn(f"{'英文' if english else '中文'}关键词有 {len(parts)} 个，规范要求 3—5 个")
+
+
+_SMALL_WORDS = {"a", "an", "the", "and", "or", "nor", "but", "of", "in", "on", "at", "to", "for", "by", "with",
+                "from", "as", "via", "vs", "per"}
+
+
+def title_case(kw):
+    """英文关键词实词首字母大写（虚词小写，已有的大写如 XGBoost、SHAP 不动）。"""
+    words = kw.split(" ")
+    out = []
+    for k, w in enumerate(words):
+        if w and w[0].islower() and (k == 0 or w.lower() not in _SMALL_WORDS):
+            w = w[0].upper() + w[1:]
+        out.append(w)
+    return " ".join(out)
+
+
+def tab_run():
+    r = OxmlElement("w:r")
+    r.append(OxmlElement("w:tab"))
+    return r
+
+
+KW_HANG = {False: 960, True: 1300}   # 关键词行悬挂缩进：“关键词：”4 个小四字；“Key Words:”约 65 磅
+
+
+def keyword_layout(p, english):
+    """关键词行悬挂缩进：转行与第一个关键词对齐。"""
+    w = KW_HANG[english]
+    set_ppr(p, "tabs")
+    tabs = p.find(W("pPr") + "/" + W("tabs"))
+    t = OxmlElement("w:tab")
+    t.set(W("val"), "left")
+    t.set(W("pos"), str(w))
+    tabs.append(t)
+    set_ppr(p, "ind", left=w, leftChars=0, hanging=w, hangingChars=0)
 
 
 REF_NUM = re.compile(r"^\s*(?:[\[［【]\s*\d+\s*[\]］】]|[（(]\s*\d+\s*[)）]|\d+\s*[\.、．])[\s　]*")
@@ -1076,16 +1207,33 @@ def renumber_references(blocks, rep):
         rest = old[m.end():] if m else old.lstrip()
         if re.match(r"[A-Za-z]", rest):
             foreign += 1
-        new_prefix = f"[{n}] "
+        new_prefix = f"[{n}]\t"   # 序号后接制表符，对齐悬挂缩进
         pPr = b.el.find(W("pPr"))
         auto = pPr is not None and pPr.find(W("numPr")) is not None
         if has_field(b.el) and not auto:
             continue
         if auto or old[:len(old) - len(rest)] != new_prefix:
             strip_leading(b.el, len(old) - len(rest))
-            prepend_text(b.el, new_prefix)
+            prepend_text(b.el, new_prefix[:-1])
+            _tab_after_prefix(b.el, new_prefix[:-1])
             rep.count("参考文献序号统一为 [1] [2] … 连续编号")
     rep.ref_count, rep.ref_foreign = n, foreign
+
+
+def _tab_after_prefix(p, prefix):
+    """在段首的“[n]”后插入制表符（同一个 run 里：<w:t>[n]</w:t><w:tab/><w:t>正文</w:t>）。"""
+    for t in p.iter(W("t")):
+        if (t.text or "").startswith(prefix):
+            rest = t.text[len(prefix):]
+            t.text = prefix
+            tab = OxmlElement("w:tab")
+            t.addnext(tab)
+            if rest:
+                t2 = OxmlElement("w:t")
+                t2.text = rest
+                t2.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                tab.addnext(t2)
+            return
 
 
 # Times New Roman 里明显比一般字母宽或窄的字符（以字号为 1）
@@ -1254,22 +1402,37 @@ def fit_table_width(tbl, rep):
     return f
 
 
+SIDE_GAP = 480          # 并排的图之间空两个小四字（缇）
+
+
+def _scale_extent(ext, f):
+    cx, cy = int(ext.get("cx", 0)), int(ext.get("cy", 0))
+    ext.set("cx", str(int(cx * f)))
+    ext.set("cy", str(int(cy * f)))
+    for a in ext.getparent().iter("{%s}ext" % A_NS):
+        if a.get("cx") is not None and int(a.get("cx")) == cx:
+            a.set("cx", str(int(cx * f)))
+            a.set("cy", str(int(int(a.get("cy", 0)) * f)))
+
+
 def fit_images(p, rep, limit=None):
-    """段落里比版心宽的图片（嵌入型或浮动型、DrawingML 或 VML）按比例缩到版心宽度。"""
+    """段落里比版心宽的图片（嵌入型或浮动型、DrawingML 或 VML）按比例缩到版心宽度。
+    一段里并排的几张嵌入型图片合起来比版心宽时，按同一比例一起缩小。"""
     limit_emu = (limit or TEXT_WIDTH) * EMU_PER_TWIP
     n = 0
+    inline = [e for e in p.iter("{%s}extent" % WP_NS) if etree.QName(e.getparent()).localname == "inline"]
+    if len(inline) > 1:
+        gaps = SIDE_GAP * EMU_PER_TWIP * (len(inline) - 1)
+        total = sum(int(e.get("cx", 0)) for e in inline)
+        if total + gaps > limit_emu * 1.01:
+            for e in inline:
+                _scale_extent(e, (limit_emu - gaps) / total)
+            n += len(inline)
     for ext in p.iter("{%s}extent" % WP_NS):
-        cx, cy = int(ext.get("cx", 0)), int(ext.get("cy", 0))
+        cx = int(ext.get("cx", 0))
         if cx <= limit_emu * 1.01:
             continue
-        f = limit_emu / cx
-        ext.set("cx", str(int(cx * f)))
-        ext.set("cy", str(int(cy * f)))
-        holder = ext.getparent()
-        for a in holder.iter("{%s}ext" % A_NS):
-            if a.get("cx") is not None and int(a.get("cx")) == cx:
-                a.set("cx", str(int(cx * f)))
-                a.set("cy", str(int(int(a.get("cy", 0)) * f)))
+        _scale_extent(ext, limit_emu / cx)
         n += 1
     for shape in p.iter("{urn:schemas-microsoft-com:vml}shape"):
         st = shape.get("style") or ""
@@ -1379,7 +1542,15 @@ def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
                     # 一行放不下的单元格左对齐：两端对齐遇到西文单词换行时会把汉字间距拉得很开
                     set_ppr(p, "jc", val="left")
                 clean_runs(p, keep_rstyles)
-    rep.count("表格改为三线表（上下线 1.5 磅、表头线 0.25 磅、无竖线），表内文字五号")
+                if ri < header and len(rows) > header:   # 表头加粗
+                    for r in iter_runs(p):
+                        rPr = r.find(W("rPr"))
+                        if rPr is None:
+                            rPr = OxmlElement("w:rPr")
+                            r.insert(0, rPr)
+                        _set_child(rPr, "b", RPR_ORDER)
+                        _set_child(rPr, "bCs", RPR_ORDER)
+    rep.count("表格改为三线表（上下线 1.5 磅、表头线 0.25 磅、无竖线），表头加粗，表内文字五号")
 
 
 # ───────────────────────── 目录 ─────────────────────────
@@ -1425,20 +1596,22 @@ def decl_sign_lines(major="", sid="", sign="", date=""):
 
 
 def decl_sign_layout(p):
-    """签名区放在页面右侧、四行左边对齐；行距照模板（1.4 倍），冒号后、“年”前留出手写的空白。"""
-    set_ppr(p, "spacing", before=0, after=0, line=336, lineRule="auto")
-    set_ppr(p, "ind", left=5100, right=0, firstLine=0, firstLineChars=0)
-    set_ppr(p, "jc", val="left")
+    """签名区在页面右侧、各行右对齐：签名、专业、学号三行的标签右边留 6.5 个字的空白给本人手写，
+    日期行右边留 2.5 个字；行距固定值 20 磅（规范的全文行距）。"""
+    date = not re.match(r"^\s*(毕业论文签名|专业|学号)", para_text(p))
+    set_ppr(p, "spacing", before=0, after=0, line=400, lineRule="exact")
+    set_ppr(p, "ind", left=0, right=600 if date else 1560, firstLine=0, firstLineChars=0)
+    set_ppr(p, "jc", val="right")
 
 
 # ───────────────────────── 空行规则 ─────────────────────────
 # 规范里的“上下各空一行”“图与上文留一行空格”等，用空段落实现（与学校模板做法一致）。
 
-GAP_BEFORE = {"decl_title": 3, "zh_title": 1, "zh_abs_heading": 1, "zh_keywords": 1, "en_title": 1,
+GAP_BEFORE = {"fig_tbl": 1, "decl_title": 3, "zh_title": 1, "zh_abs_heading": 1, "zh_keywords": 1, "en_title": 1,
               "en_abs_heading": 1, "en_keywords": 1, "toc_heading": 0, "toc_field": 0, "h1": 0, "h2": 0,
               "h3": 0, "figure": 1, "tbl_caption": 1, "ref_heading": 1, "appendix_heading": 0,
               "appendix_title": 1, "ack_heading": 1}
-GAP_AFTER = {"decl_title": 2, "zh_title": 1, "zh_subtitle": 1, "zh_abs_heading": 1, "en_title": 1,
+GAP_AFTER = {"fig_tbl": 1, "decl_title": 2, "zh_title": 1, "zh_subtitle": 1, "zh_abs_heading": 1, "en_title": 1,
              "en_abs_heading": 1, "toc_heading": 0, "toc_field": 0, "h1": 0, "h2": 0, "h3": 0,
              "fig_caption": 1, "tbl": 1, "tbl_note": 1, "ref_heading": 1, "appendix_heading": 0,
              "appendix_title": 1, "ack_heading": 1}
@@ -1525,7 +1698,10 @@ def _sect_xml(kind):
     cols = OxmlElement("w:cols")
     cols.set(W("space"), "425")
     sp.append(cols)
-    grid = OxmlElement("w:docGrid")   # 不设网格类型：行距完全由段落的“固定值/倍数”决定
+    # 行网格 15.6 磅（Word / WPS 中文文档的默认值）。只有标题样式对齐网格（其余段落 snapToGrid=0，行距仍由
+    # “固定值 / 倍数”决定）：标题的倍数行距按网格行算，文字在行内居中
+    grid = OxmlElement("w:docGrid")
+    grid.set(W("type"), "lines")
     grid.set(W("linePitch"), "312")
     sp.append(grid)
     return sp
@@ -1596,6 +1772,8 @@ def layout_sections(doc, blocks, S, rep):
             b.brk = False   # 附录题名紧跟“附录X”（从“附录X 标题”拆出来的段落可能带着原段的分页）
         elif b.zone == "en_abs" and not en_done:
             en_done = b.brk = True
+        elif b.role == "h1" and b.zone == "body":
+            b.brk = True    # 每章另起一页（第一章是正文节的开头，已经另起）
     section_starts = {i for i, _ in starts}
     first_content = next((i for i, b in enumerate(blocks) if b.role != "blank"), None)
     for i, b in enumerate(blocks):
@@ -1650,6 +1828,7 @@ def layout_sections(doc, blocks, S, rep):
                 p.append(r)
     rep.count("页面统一为 A4 纵向，页边距上下 2.54cm / 左 3cm / 右 2.2cm")
     rep.count("重设分节与页码：封面、声明无页码；摘要用罗马数字；目录独立编页；正文从 1 起，页脚居中，无页眉")
+    rep.count("正文每章另起一页")
 
 
 def _text_before_break(p):
@@ -1924,8 +2103,16 @@ def content_checks(blocks, rep):
     for kind in ("图", "表"):   # 规范：图、表按出现先后全文顺序编号
         nums = []
         for b in blocks:
-            if b.zone == "body" and b.role in ("fig_caption", "tbl_caption"):
-                m = CAPTION_RE.match(para_text(b.el))
+            if b.zone != "body":
+                continue
+            if b.role in ("fig_caption", "tbl_caption"):
+                els = [b.el]
+            elif b.kind == "tbl" and is_figure_table(b.el):
+                els = figure_table_paras(b.el)[1]
+            else:
+                continue
+            for el in els:
+                m = CAPTION_RE.match(para_text(el))
                 if m and m.group(2) == kind and not m.group(1) and m.group(3).isdigit():
                     nums.append(int(m.group(3)))
         if nums and nums != list(range(1, len(nums) + 1)):
@@ -2203,6 +2390,8 @@ def format_document(doc, blocks, rep, renumber=True):
                 for cp in b.el.iter(W("p")):
                     reset_ppr(cp, S["equation"], keep=("jc",))
                 rep.count("公式为 Word 公式（显示模式居中），编号（n）靠右")
+            elif is_figure_table(b.el):
+                format_figure_table(b.el, S, keep_rs, rep)
             elif b.zone not in ("cover", "decl"):
                 nxt = next((x for x in blocks[bi + 1:] if not (x.kind == "p" and (x.role == "blank" or not
                                                                                    para_text(x.el).strip()))), None)
@@ -2263,6 +2452,12 @@ def format_document(doc, blocks, rep, renumber=True):
                 prepend_text(p, "——")
         if role in ("zh_keywords", "en_keywords"):
             rebuild_keywords(b, role == "en_keywords", rep)
+        if role == "h1" and b.zone == "body" and not has_field(p):
+            m = re.fullmatch(r"(\d{1,2}[ 　]+)([一-鿿])[ 　]*([一-鿿])", para_text(p).strip())
+            new = m and m.group(1) + m.group(2) + "　" + m.group(3)
+            if m and new != para_text(p).strip() and p.find(".//" + W("footnoteReference")) is None:
+                set_para_text(p, new)    # “1 绪论”→“1 绪　论”
+                rep.count("两个字的一级标题字间空一格（如“1 绪　论”）")
 
         if role == "figure" or (b.zone not in ("cover", "decl") and has_image(p)):
             fit_images(p, rep)
@@ -2285,6 +2480,8 @@ def format_document(doc, blocks, rep, renumber=True):
         reset_ppr(p, S[style_of[role]], keep=keep)
         if role == "tbl_caption":
             set_ppr(p, "keepNext")   # 表题与表不分页
+        if role in ("zh_keywords", "en_keywords") and not has_field(p):
+            keyword_layout(p, role == "en_keywords")
         if role == "equation" and "\t" not in para_text(p):
             set_ppr(p, "jc", val="center")
         if role == "tbl_unit":
