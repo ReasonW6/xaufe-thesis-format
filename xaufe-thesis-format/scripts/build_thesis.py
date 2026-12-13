@@ -110,6 +110,11 @@ def column_widths(rows, ncols, total=None):
         if sum(trial) <= total:
             width = trial
             break
+    width = list(width)
+    # 余下的宽度先给差得最少的列，补到一行放得下；剩下的再按差额分给还要折行的列
+    for j in sorted(range(ncols), key=lambda j: want[j] - width[j]):
+        if want[j] - width[j] <= total - sum(width):
+            width[j] = want[j]
     spare, extra = total - sum(width), [w - x for w, x in zip(want, width)]
     return [int(x + spare * e / sum(extra)) for x, e in zip(width, extra)]
 

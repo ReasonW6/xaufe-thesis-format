@@ -8,6 +8,7 @@ fix_thesis.py（修正已有论文）与 build_thesis.py（从内容生成论文
 所有数值均出自《西安财经大学本科毕业论文（设计）撰写规范》，见 references/format-spec.md。
 """
 import copy
+import datetime
 import re
 import unicodedata
 
@@ -777,7 +778,7 @@ STYLE_DEFS = {
     "app_sub":  ("附录小标题", "XufeAppendixSub", dict(jc="left", line=360, keep_next=True, snap=True),
                  dict(east=SONG, latin=TNR, size=12, bold=True)),
     "ref":      ("参考文献条目", "XufeReference",
-                 dict(jc="left", left=REF_HANG, hanging=REF_HANG, tabs=[("left", REF_HANG, None)], **EXACT20),
+                 dict(jc="both", left=REF_HANG, hanging=REF_HANG, tabs=[("left", REF_HANG, None)], **EXACT20),
                  dict(size=10.5)),
     "decl":     ("声明标题", "XufeDeclTitle", dict(jc="center", line=360), dict(east=SONG, latin=TNR, size=22, bold=True)),
     # 声明正文：小四宋体；行距按规范“页面设置”的全文要求用固定值 20 磅（2027 届封皮模板是 1.4 倍，以规范为准）
@@ -1197,6 +1198,7 @@ def rebuild_keywords(b, english, rep):
     if (label + " " if english else label) + content != old:
         rep.count("英文关键词行规范化（Key Words 加粗、逗号分隔、末尾无标点）" if english
                   else "中文关键词行规范化（“关键词”加粗、分号分隔、末尾无标点）")
+    rep.keywords["en" if english else "zh"] = len(parts)
     if not 3 <= len(parts) <= 5:
         rep.warn(f"{'英文' if english else '中文'}关键词有 {len(parts)} 个，规范要求 3—5 个")
 
@@ -1237,6 +1239,7 @@ def keyword_layout(p, english):
     set_ppr(p, "ind", left=w, leftChars=0, hanging=w, hangingChars=0)
 
 
+URL_RE = re.compile(r"https?[:：]|www\.|doi\.org", re.I)
 REF_NUM = re.compile(r"^\s*(?:[\[［【]\s*\d+\s*[\]］】]|[（(]\s*\d+\s*[)）]|\d+\s*[\.、．])[\s　]*")
 
 
@@ -1966,7 +1969,7 @@ def add_footnote(doc, p, text):
     root = etree.fromstring(part.blob)
     fid = max([int(f.get(W("id"))) for f in root.findall(W("footnote"))] + [0]) + 1
     fn = parse_xml(
-        '<w:footnote %s w:id="%d"><w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteRef/></w:r>'
+        '<w:footnote %s w:id="%d"><w:p><w:r><w:footnoteRef/></w:r>'
         '<w:r><w:t xml:space="preserve"> </w:t></w:r></w:p></w:footnote>' % (nsdecls("w"), fid))
     fn.find(W("p")).append(make_run(text))
     root.append(fn)
@@ -1983,8 +1986,42 @@ def add_footnote(doc, p, text):
     p.append(r)
 
 
+def _footnote_mark(p):
+    """脚注区的注号：去掉上角标，和注文之间空一个半角空格。"""
+    ref = p.find(".//" + W("footnoteRef"))
+    if ref is None:
+        return
+    r = ref.getparent()
+    rPr = r.find(W("rPr"))
+    if rPr is not None:
+        _drop(rPr, "rStyle", "vertAlign", "position")
+        if not len(rPr):
+            r.remove(rPr)
+    if ref.getnext() is not None:      # 注号和文字在同一个 run 里
+        return
+    nxt = next((x for x in r.itersiblings() if x.tag == W("r") and x.find(W("footnoteRef")) is None), None)
+    if nxt is not None and not re.match(r"[\s　]", "".join(
+            (c.text or "") if c.tag == W("t") else "\t" if c.tag == W("tab") else "" for c in nxt) or " "):
+        r.addnext(make_run(" "))
+
+
 def format_footnotes(doc, S, keep_rstyles, rep):
-    """脚注：小五宋体，注号 ①②③，每页重新编号。"""
+    """脚注：小五宋体，注号 ①②③，每页重新编号。正文里的注号用右上角标；
+    脚注区里的注号照规范“空两格后写出相应的注号，再写注文，用小五宋体”，和注文同样大小、不设上角标
+    （设了上角标只有 4.6 磅，看不清）。"""
+    marks = 0
+    for ref in doc.element.body.iter(W("footnoteReference")):
+        r = ref.getparent()
+        rPr = r.find(W("rPr"))
+        if rPr is None:
+            rPr = OxmlElement("w:rPr")
+            r.insert(0, rPr)
+        va = rPr.find(W("vertAlign"))
+        if (va is None or va.get(W("val")) != "superscript") and rPr.find(W("rStyle")) is None:
+            marks += 1
+        _set_child(rPr, "vertAlign", RPR_ORDER, val="superscript")
+    if marks:
+        rep.count("正文里的脚注号改为右上角标", marks)
     part = _footnotes_part(doc)
     if part is None:
         return
@@ -1997,6 +2034,7 @@ def format_footnotes(doc, S, keep_rstyles, rep):
         for p in fn.findall(W("p")):
             reset_ppr(p, S["footnote"])
             clean_runs(p, keep_rstyles)
+            _footnote_mark(p)
     if not n:
         return
     part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
@@ -2027,6 +2065,7 @@ class Report:
         self.chapter_style_captions = 0
         self.ref_count = self.ref_foreign = 0
         self.parts = {}
+        self.keywords = {}     # zh / en 关键词个数
 
     def count(self, what, n=1):
         self.changes[what] = self.changes.get(what, 0) + n
@@ -2061,6 +2100,40 @@ def _cite_numbers(s):
         else:
             out += [int(x) for x in re.findall(r"\d+", part)]
     return out
+
+
+def reference_checks(blocks, rep):
+    """参考文献条目本身：近 5 年文献的比例、联机文献的引用日期和网址、外文条目里的中文标点。只提示不改。"""
+    items = [(k, para_text(b.el)) for k, b in enumerate((b for b in blocks if b.role == "ref_item"), 1)]
+    this_year = datetime.date.today().year
+    years = []
+    for _, t in items:
+        t = re.split(r"https?[:：]|www\.", t)[0]
+        t = re.sub(r"[\[［]\s*\d{4}[-－/.年][^\]］]*[\]］]", "", t)      # 引用日期不算出版年
+        t = re.sub(r"[:：]\s*[A-Za-z]?\d+\s*[-－—–+]\s*[A-Za-z]?\d+", "", t)   # 页码
+        ys = [int(y) for y in re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", t) if int(y) <= this_year]
+        if ys:
+            years.append(max(ys))
+    recent = sum(1 for y in years if y >= this_year - 5)
+    if len(years) >= 5 and recent * 2 < len(years):
+        rep.warn(f"参考文献里 {this_year - 5} 年以来的只有 {recent} 篇（共 {len(years)} 篇能认出年份），"
+                 "规范要求以近 5 年的文献为主")
+
+    def listed(ns):
+        return "、".join(f"[{k}]" for k in ns[:10]) + ("…" if len(ns) > 10 else "")
+    online = [(k, t) for k, t in items if URL_RE.search(t) or re.search(r"/\s*OL\s*[\]］]", t, re.I)]
+    no_date = [k for k, t in online if not re.search(r"[\[［]\s*\d{4}\s*[-－/.年]\s*\d{1,2}[^\]］]*[\]］]", t)]
+    no_url = [k for k, t in online if not URL_RE.search(t)]
+    no_mark = [k for k, t in online if not re.search(r"[\[［]\s*[A-Z]{1,2}\s*/\s*(?:OL|CD|DK|MT)\s*[\]］]", t)]
+    if no_date:
+        rep.warn(f"参考文献 {listed(no_date)} 是联机文献，缺引用日期（规范：联机文献必须写 [引用日期]，如 [2026-04-15]）")
+    if no_url:
+        rep.warn(f"参考文献 {listed(no_url)} 标了 /OL，缺网址（规范：要写获取和访问路径）")
+    if no_mark:
+        rep.warn(f"参考文献 {listed(no_mark)} 有网址，类型标志没写载体（规范：电子文献写成 [EB/OL]、[J/OL] 等）")
+    punct = [k for k, t in items if not re.search(r"[\u4e00-\u9fff]", t) and re.search(r"[，。；：（）［］]", t)]
+    if punct:
+        rep.warn(f"外文参考文献 {listed(punct)} 里有中文标点，规范要求英文文献用英文半角标点，标点后空一格")
 
 
 def citation_checks(blocks, rep):
@@ -2122,6 +2195,13 @@ def content_checks(blocks, rep):
     for b in blocks:
         if b.role == "zh_title" and len(norm(b.text)) > 24:
             rep.warn(f"论文题目 {len(norm(b.text))} 字，规范建议不超过 24 个汉字")
+    en_title = " ".join(para_text(b.el) for b in blocks if b.role == "en_title")
+    words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9'’/\-]*", en_title) if w.lower() not in _SMALL_WORDS]
+    if len(words) > 12:
+        rep.warn(f"英文题目有 {len(words)} 个实词，规范要求外文题目一般不超过 12 个实词")
+    kw = rep.keywords
+    if len(kw) == 2 and kw["zh"] != kw["en"]:
+        rep.warn(f"中文关键词 {kw['zh']} 个、英文关键词 {kw['en']} 个，数量不一致：规范要求英文关键词与中文对应")
     n = chars(lambda b: b.zone == "zh_abs" and b.role == "body")
     if n and not 200 <= n <= 400:
         rep.warn(f"中文摘要约 {n} 字，规范要求 300 字左右")
@@ -2136,6 +2216,10 @@ def content_checks(blocks, rep):
             rep.warn(f"参考文献 {rep.ref_count} 篇，规范要求一般不少于 10 篇")
         if rep.ref_foreign < 2:
             rep.warn(f"外文参考文献 {rep.ref_foreign} 篇，规范要求不少于 2 篇")
+        reference_checks(blocks, rep)
+    body_n, app_n = (chars(lambda b, z=z: b.zone == z) for z in ("body", "appendix"))
+    if body_n and app_n > body_n:
+        rep.warn(f"附录约 {app_n} 字，比正文（约 {body_n} 字）还长：规范要求附录篇幅一般不超过正文")
     if rep.chapter_style_captions:
         rep.warn(f"有 {rep.chapter_style_captions} 个图/表题用了分章编号（如 图2-1），规范要求全文顺序编号（图1、图2…）；"
                  "改编号需同步改正文里的引用，未自动处理")
@@ -2524,6 +2608,8 @@ def format_document(doc, blocks, rep, renumber=True):
         reset_ppr(p, S[style_of[role]], keep=keep)
         if role == "tbl_caption":
             set_ppr(p, "keepNext")   # 表题与表不分页
+        if role == "ref_item" and URL_RE.search(para_text(p)):
+            set_ppr(p, "jc", val="left")   # 网址不能断行，两端对齐会把它上一行的字距拉得很开
         if role in ("zh_keywords", "en_keywords") and not has_field(p):
             keyword_layout(p, role == "en_keywords")
         if role == "equation" and "\t" not in para_text(p):

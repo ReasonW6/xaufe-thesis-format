@@ -213,11 +213,8 @@ def endnotes_to_footnotes(doc, rep):
             for er in list(fn.iter(W("endnoteRef"))):
                 fr = etree.Element(W("footnoteRef"))
                 er.getparent().replace(er, fr)
-            for rs in list(fn.iter(W("rStyle"))):   # 尾注引用样式 → 上标
-                rpr = rs.getparent()
-                rpr.remove(rs)
-                if rpr.getparent().find(W("footnoteRef")) is not None:
-                    xf._set_child(rpr, "vertAlign", xf.RPR_ORDER, val="superscript")
+            for rs in list(fn.iter(W("rStyle"))):   # 尾注引用样式；脚注区注号的格式由 format_footnotes 统一
+                rs.getparent().remove(rs)
             if _BIB.search("".join(t.text or "" for t in fn.iter(W("t")))):
                 bib += 1
             mapping[old] = str(next_id)

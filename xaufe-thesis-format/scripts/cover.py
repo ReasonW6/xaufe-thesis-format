@@ -180,7 +180,7 @@ def build(doc, meta):
     info_font = (SONG, SONG, 16, False)    # 规范：“三号宋体”，学号、班级里的数字也用宋体
     values = [(meta.get(k) or "").strip() for k, _ in INFO_FIELDS]
     # 两个字的姓名中间空一格，和三个字的姓名一样宽
-    values = [v[0] + "　" + v[1] if k in ("author", "advisor") and re.fullmatch(r"[一-鿿]{2}", v) else v
+    values = [v[0] + "　" + v[-1] if k in ("author", "advisor") and re.fullmatch(r"[一-鿿][ 　]*[一-鿿]", v) else v
               for (k, _), v in zip(INFO_FIELDS, values)]
     room = xf.TEXT_WIDTH - INFO_IND - INFO_LABEL_W
     width = min(room, max([INFO_W] + [_width_twips(v, 16) + 160 for v in values]))

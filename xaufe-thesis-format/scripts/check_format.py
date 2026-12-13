@@ -186,6 +186,33 @@ CJK = re.compile(r"[一-鿿]")
 LAT = re.compile(r"[A-Za-z0-9]")
 
 
+TITLE_NUM = re.compile(r"^(第[0-9一二三四五六七八九十]{1,3}章|\d{1,2}(?:[.．]\d{1,2}){0,2}[.．、]?)\s*")
+
+
+def toc_entries(d, items, zones):
+    """目录条目：[(标题文字, 页码文字)]。页码是最后一个制表符后面的内容。"""
+    out = []
+    for (kind, el, t), z in zip(items, zones):
+        if z != "toc" or kind != "p" or not d.style_name(d.pstyle(el)).startswith("toc"):
+            continue
+        tx = "".join((x.text or "") if x.tag == W + "t" else "\t"
+                     for r in runs_of(el) for x in r if x.tag in (W + "t", W + "tab")).strip()
+        if "\t" not in tx or not norm(tx):
+            continue
+        head, page = tx.rsplit("\t", 1)
+        if norm(page).isdigit():
+            out.append((norm(head), norm(page)))
+    return out
+
+
+def same_title(a, b):
+    """目录条目和标题是否一致。标题用自动编号时文字里没有编号，所以两边都有编号才比编号。"""
+    ma, mb = TITLE_NUM.match(a), TITLE_NUM.match(b)
+    if norm(TITLE_NUM.sub("", a)) != norm(TITLE_NUM.sub("", b)):
+        return False
+    return not (ma and mb) or re.sub(r"[.．、]$", "", ma.group(1)) == re.sub(r"[.．、]$", "", mb.group(1))
+
+
 class Checker:
     def __init__(self, d):
         self.d = d
@@ -1045,7 +1072,33 @@ def check(path, pdf=None, orig=None):
     if gaps:
         c.notes.append(f"正文里有 {len(gaps)} 处两段之间空了一行（规范的正文段落之间不空行），如“{gaps[0]}”之后。"
                        "是多按的回车就删掉（fix_thesis.py 修正时会自动删）")
+    # 目录：条目要和正文标题一致（改了标题、没更新目录是最常见的错），并且有参考文献和附录
+    toc = toc_entries(d, items, zones)
+    if toc:
+        heads = [norm(t) for (kind, el, t), z in zip(items, zones) if z == "body" and kind == "p" and norm(t)
+                 and (d.style_name(d.pstyle(el)).startswith("heading") or d.ppr(el)["outline"] is not None)
+                 and (d.ppr(el)["outline"] or 0) <= 2]
+        listed = [h for h, _ in toc if not re.match(r"^(参考文献|附录|致谢)", h)]
+        extra = [h for h in listed if not any(same_title(h, x) for x in heads)]
+        lost = [h for h in heads if not any(same_title(h, x) for x in listed)]
+        if extra or lost:
+            c.bad("目录", "和正文标题不一致（规范：目录中的标题应与正文中的标题一致）"
+                  + (f"；目录里有、正文里没有：{'、'.join(f'“{h[:16]}”' for h in extra[:4])}" if extra else "")
+                  + (f"；正文里有、目录里没有：{'、'.join(f'“{h[:16]}”' for h in lost[:4])}" if lost else "")
+                  + "。在目录上右键 → 更新域 → 更新整个目录")
+        for z, name in (("refs", "参考文献"), ("appendix", "附录")):
+            if z in zones and not any(h.startswith(name) for h, _ in toc):
+                c.bad("目录", f"没有列出{name}（规范：目录应包括一、二、三级标题、参考文献及附录的页码）")
     # 脚注
+    marks = [r for r in d.body.iter(W + "r") if r.find(W + "footnoteReference") is not None]
+    plain = 0
+    for r in marks:
+        p = r.getparent()
+        while p is not None and p.tag != W + "p":
+            p = p.getparent()
+        plain += p is not None and d.rpr(p, r)["vert"] != "superscript"
+    if plain:
+        c.bad("脚注", f"正文里有 {plain} 个脚注号不是上角标（规范：正文中的加注采用右上角标注，形式为“①”）")
     try:
         fn = etree.fromstring(d.z.read("word/footnotes.xml"))
         for f in fn.findall(W + "footnote"):
@@ -1053,6 +1106,11 @@ def check(path, pdf=None, orig=None):
                 continue
             for p in f.findall(W + "p"):
                 c.check_font(p, "[脚注]", SONG, None, 9)
+                if p.find(".//" + W + "footnoteRef") is not None:
+                    ind = d.ppr(p)["ind"]    # 规范：空两格后写注号；两个小五号字 = 18 磅
+                    if ind.get("firstLineChars") != "200" and abs(int(ind.get("firstLine", 0)) - 360) > 20 \
+                            and not re.match(r"^[ 　]{2}", text_of(p)):
+                        c.bad(f"[脚注]“{norm(text_of(p))[:12]}”", "注号前没有空两格（规范：空两格后写出注号，再写注文）")
                 c.counts["脚注"] += 1
     except KeyError:
         pass
@@ -1107,6 +1165,12 @@ def check(path, pdf=None, orig=None):
                 if z in ("toc", "body") and (found + 1) % 2 == 0:
                     c.bad(f"奇数页[{z}]", f"{'目录' if z == 'toc' else '正文'}从第 {found + 1} 页（偶数页）开始，"
                           "规范要求奇数页起排：运行 word_tools.py refresh --pad-odd")
+        # 规范：摘要与关键词应在同一页
+        for z, name, lab in (("zh", "中文摘要", r"[【\[]?关键词[】\]]?[:：]"), ("en", "英文摘要", r"key-?words?[:：]")):
+            k = c.counts.get(f"起始页_{z}")     # 只认行首的“关键词：”，摘要正文里提到“关键词”的不算
+            has = [any(re.match(lab, norm(x), re.I) for x in pg.splitlines()) for pg in pages]
+            if k and not has[k - 1] and any(has[k:k + 2]):
+                c.bad(name, f"和关键词不在同一页（规范：摘要与关键词应在同一页）：把{name}压缩到一页以内")
         # 页脚页码（含页底脚注文字），供人工核对“摘要 I II / 目录 1 2 / 正文 1 2 …”
         labels = []
         for ph, bl in pdoc:
@@ -1114,6 +1178,18 @@ def check(path, pdf=None, orig=None):
             label = norm(max(foot, key=lambda b: b[1])[4]) if foot else ""   # 页码 = 最底下的短文字，不是脚注
             labels.append(label or "-")
         c.counts["页脚页码"] = ",".join(labels)
+        # 目录页码和实际页码对不上：目录没更新
+        first_body = c.counts.get("起始页_body")
+        if toc and first_body:
+            stale = []
+            for head, page in toc:
+                at = [labels[k] for k in range(first_body - 1, len(pages))
+                      if any(norm(x) == head for x in pages[k].splitlines())]
+                if at and page not in at:
+                    stale.append(f"“{head[:14]}”目录写 {page}、实际 {at[0]}")
+            if stale:
+                c.bad("目录", f"有 {len(stale)} 条页码和实际不符：{'；'.join(stale[:3])}{'…' if len(stale) > 3 else ''}。"
+                              "运行 word_tools.py refresh，或在目录上右键 → 更新域")
     # —— 内容是否丢失 ——
     if orig:
         o = Doc(orig)
