@@ -549,6 +549,16 @@ def _split_tables(doc, splits):
     from docx.oxml import OxmlElement
     from xufe_format import (W, CAPTION_RE, _find_style, make_run, norm, para_text, reset_ppr, set_ppr)
     tables = _body_tables(doc)
+    def rest_of(tbl):
+        """上一轮已经拆出去的下半部分：(续表题和单位等段落, 表格)；后面不是续表时返回 None。"""
+        cap, els = tbl.getnext(), []
+        while cap is not None and cap.tag == W("p") and len(els) < 3:
+            els.append(cap)
+            cap = cap.getnext()
+        if els and cap is not None and cap.tag == W("tbl") and any(
+                (b.get(W("name")) or "").startswith(_CONT_MARK) for b in els[0].iter(W("bookmarkStart"))):
+            return els, cap
+        return None
     st = _find_style(doc.styles.element, "caption")
     cap_style = st.get(W("styleId")) if st is not None else "Caption"
     used = {int(b.get(W("id"))) for b in doc.element.body.iter(W("bookmarkStart")) if (b.get(W("id")) or "").isdigit()}
@@ -576,7 +586,7 @@ def _split_tables(doc, splits):
         while k > len(header) and continues(rows[k]):
             k -= 1
         # 表题：往上找最近的“表N …”
-        num, prev = None, tbl.getprevious()
+        num, prev, unit = None, tbl.getprevious(), None
         for _ in range(4):
             if prev is None or prev.tag != W("p"):
                 break
@@ -585,7 +595,9 @@ def _split_tables(doc, splits):
                 num = para_text(prev)[:m.start(1)].strip() + "续表" + m.group(3)   # 附录里是“附录1续表1”
                 break
             if norm(para_text(prev)):
-                break
+                if unit is not None or len(norm(para_text(prev))) > 20:
+                    break
+                unit = prev                # 表题和表格之间的单位行（“万元”“%”）：续表上方也写上
             prev = prev.getprevious()
         if k <= len(header) or num is None:
             skipped.append(f"第 {ti} 个表格" + ("（上方没找到“表N”表题）" if num is None else "（表头太高，没法拆）"))
@@ -605,6 +617,13 @@ def _split_tables(doc, splits):
             t2.append(h)
         for tr in rows[k:]:
             t2.append(tr)
+        later = rest_of(tbl)               # 版面变了、上半部分又跨页：剩下几行和原来的续表并起来，不另成一小段
+        if later:
+            els, t3 = later
+            for tr in t3.findall(W("tr"))[len(header):]:
+                t2.append(tr)
+            for x in els + [t3]:
+                x.getparent().remove(x)
         cap = OxmlElement("w:p")
         reset_ppr(cap, cap_style)
         set_ppr(cap, "keepNext")
@@ -623,6 +642,8 @@ def _split_tables(doc, splits):
         cap.append(be)
         tbl.addnext(cap)
         cap.addnext(t2)
+        if unit is not None:
+            cap.addnext(copy.deepcopy(unit))
         done += 1
     return done, skipped
 

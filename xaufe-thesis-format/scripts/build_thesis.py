@@ -44,26 +44,53 @@ HTML_TAG = re.compile(r"</?([A-Za-z][A-Za-z0-9]*)\b[^<>]*>")
 
 # 行内公式 $…$、斜体 *K* 前面只排除英文字母数字（中文习惯不留空格：“其中$x$为…”“前*K*个”；
 # 用 \w 会把汉字也排除掉，“前*K*个”就不认了）
-TOKEN = re.compile(r"(\*\*.+?\*\*|(?<![\*A-Za-z0-9_])\*[^*\s](?:[^*]*[^*\s])?\*(?!\*)|<sup>.+?</sup>|<sub>.+?</sub>"
-                   r"|\[\^[^\]]+\]|(?<![\\$A-Za-z0-9])\$(?=\S)(?:\\\$|[^$\n])+?(?<=\S)\$(?![A-Za-z0-9$]))")
+_MATH = r"(?<![\\$A-Za-z0-9])\$(?=\S)(?:\\\$|[^$\n])+?(?<=\S)\$(?![A-Za-z0-9$])"
+TOKEN = re.compile(r"(`[^`\n]+`|\*\*\*[^*\s].*?\*\*\*|\*\*.+?\*\*(?!\*)|(?<![\*A-Za-z0-9_])\*[^*\s](?:[^*]*[^*\s])?\*(?!\*)"
+                   r"|<sup>.+?</sup>|<sub>.+?</sub>|\[\^[^\]]+\]|" + _MATH + ")")
+MATH = re.compile(_MATH)
+CELL = re.compile(r"`[^`\n]+`|" + _MATH + r"|\\\||\|")        # 表格行里：代码、公式里的竖线和 \| 不是分隔符
 # 转义的方括号 \[ \]：输出普通方括号，不当文献引用（如数值区间 \[1,2\]）
 ESCAPED_BRACKET = re.compile(r"\\([\[\]])")
-# 负数的负号：前面不是字母、数字、右括号（排除“2019-05”“A-1”“f(x)-1”这类连字符和减号），后面紧跟数字。
-# 改成减号“−”，后面加 Word 的“无宽度不间断”字符（U+200D），Word 就不会在负号后面断行（“[−”留在行尾）
-NEG_NUMBER = re.compile(r"(?<![A-Za-z0-9_.)\]）}\u2212-])[-\u2212](?=\d)")
-NO_BREAK = "\u200d"
+NEG_NUMBER, NO_BREAK = xf.NEG_NUMBER, xf.NO_BREAK       # 负数的负号
 # 围栏代码块：``` 或 ~~~ 开头（可带语言名），到同样的围栏结束
 FENCE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
 FIG_TOLERANCE = 0.10                       # 插入宽度与图片原生宽度相差超过 10% 时提醒
 
 
 # 单元格里不占宽度的 Markdown 标记：估列宽时去掉
-_MARKUP = re.compile(r"\*\*|(?<![A-Za-z0-9_])\*|\$|\\(?=[\[\]])|</?su[pb]>")
+_MARKUP = re.compile(r"\*\*|(?<![A-Za-z0-9_])\*|\$|`|\\(?=[\[\]])|</?su[pb]>|\[\^[^\]]+\]")
+
+
+def cell_text(piece):
+    """单元格文字排出来的样子（估列宽用）：公式按转换后的样子算，不按 LaTeX 源码的字数。"""
+    def flat(m):
+        try:
+            return omml.flat_text(omml.latex_to_omath(m.group(0)[1:-1], []))
+        except omml.LatexError:
+            return m.group(0)
+    return _MARKUP.sub("", MATH.sub(flat, piece))
+
+
+def split_row(ln):
+    """表格的一行切成单元格。竖线写成 \\|，或写在 $公式$、`代码` 里的，不当分隔符。"""
+    s, cells, cur, pos = ln.strip(), [], "", 0
+    if s.startswith("|"):
+        s = s[1:]
+    for m in CELL.finditer(s):
+        cur += s[pos:m.start()]
+        pos = m.end()
+        if m.group(0) == "|":
+            cells.append(cur.strip())
+            cur = ""
+        else:
+            cur += "|" if m.group(0) == "\\|" else m.group(0)
+    cur += s[pos:]
+    return cells + [cur.strip()] if cur.strip() else cells
 
 
 def column_widths(rows, ncols):
     """按内容估各列宽度（算法见 xufe_format.column_widths）。单元格里用 <br> 换行的，每一行分开算。"""
-    cols = [[[_MARKUP.sub("", piece) for piece in HTML_BR.split(row[k] if k < len(row) else "")] for row in rows]
+    cols = [[[cell_text(piece) for piece in HTML_BR.split(row[k] if k < len(row) else "")] for row in rows]
             for k in range(ncols)]
     return xf.column_widths([sum(c, []) for c in cols], [c[0] for c in cols] if len(rows) > 1 else None)
 
@@ -192,7 +219,7 @@ class Builder:
         for m in ESCAPED_BRACKET.finditer(text):
             if m.start() > pos:
                 p.append(xf.make_run(text[pos:m.start()], **fmt))
-            p.append(xf.make_run(m.group(1), vert="baseline", **fmt))
+            p.append(xf.make_run(m.group(1), **{"vert": "baseline", **fmt}))
             pos = m.end()
         if pos < len(text):
             p.append(xf.make_run(text[pos:], **fmt))
@@ -205,32 +232,44 @@ class Builder:
             if tag.lower() not in ("sup", "sub"):
                 self.rep.warn(f"正文里有不支持的 HTML 标记 <{tag}>，原样输出了（行内只支持 <sup> <sub>，"
                               "加粗、斜体用 **…** 和 *…*）")
+        self.marks(p, text)
+
+    def marks(self, p, text, **fmt):
+        """行内标记，可以嵌套（***粗斜***、**含 *斜体* 的粗体**、x<sub>*i*</sub>）。"""
         pos = 0
         for m in TOKEN.finditer(text):
             if m.start() > pos:
-                self.plain(p, text[pos:m.start()])
+                self.plain(p, text[pos:m.start()], **fmt)
             tok = m.group(0)
-            if tok.startswith("**"):
-                self.plain(p, tok[2:-2], bold=True)
+            if tok.startswith("`"):            # 行内代码：规范没有另定字体，去掉反引号、按正文字体排
+                p.append(xf.make_run(tok[1:-1], **fmt))
+            elif tok.startswith("***"):
+                self.marks(p, tok[3:-3], **{**fmt, "bold": True, "italic": True})
+            elif tok.startswith("**"):
+                self.marks(p, tok[2:-2], **{**fmt, "bold": True})
             elif tok.startswith("[^"):
                 note = self.footnotes.get(tok[2:-1])
                 if note:
-                    xf.add_footnote(self.doc, p, note)
+                    box = OxmlElement("w:p")
+                    self.marks(box, re.sub(r"\[\^[^\]]+\]", "", note))
+                    xf.add_footnote(self.doc, p, list(box))
                     self.used_notes.add(tok[2:-1])
                 else:
                     p.append(xf.make_run(tok))
                     self.rep.warn(f"脚注 {tok} 没有定义，原样留在了正文里：在任意位置单独一行写“{tok}: 脚注文字”")
             elif tok.startswith("$"):
                 self.inline_math(p, tok[1:-1])
+                if fmt.get("bold") and p[-1].tag == omml.M("oMath"):
+                    xf.bold_math(p[-1])
             elif tok.startswith("<sup>"):
-                p.append(xf.make_run(tok[5:-6], vert="superscript"))
+                self.marks(p, tok[5:-6], **{**fmt, "vert": "superscript"})
             elif tok.startswith("<sub>"):
-                p.append(xf.make_run(tok[5:-6], vert="subscript"))
+                self.marks(p, tok[5:-6], **{**fmt, "vert": "subscript"})
             else:
-                self.plain(p, tok[1:-1], italic=True)
+                self.marks(p, tok[1:-1], **{**fmt, "italic": True})
             pos = m.end()
         if pos < len(text):
-            self.plain(p, text[pos:])
+            self.plain(p, text[pos:], **fmt)
 
     def inline_math(self, p, src):
         """正文里的行内公式 $…$ → Word 公式。"""
@@ -296,7 +335,7 @@ class Builder:
                     sh.height, sh.width = int(sh.height * f), int(sh.width * f)
             for full, sh, _ in shapes:
                 self.check_figure_size(label, full, sh.width / 360000)
-        self.para("fig_caption", f"{label} {caption}".rstrip(), inline=False)
+        self.para("fig_caption", f"{label} {caption}".rstrip())
 
     def figure_row(self, spec):
         """spec：[(图题, 路径, 宽度cm 或 None)]。几张图左右并排、各自有图题：放进无框线表格（xf.figure_table），
@@ -320,7 +359,7 @@ class Builder:
             if shape.width > room:
                 shape.height, shape.width = int(shape.height * room / shape.width), room
             self.check_figure_size(label, full, shape.width / 360000)
-            cap.append(xf.make_run(f"{label} {caption}".rstrip()))
+            self.inline(cap, f"{label} {caption}".rstrip())
 
     def check_figure_size(self, label, path, inserted_cm):
         """规范要求图中文字五号：图要按原尺寸插入，纸面字号才等于出图时设的字号。
@@ -350,7 +389,7 @@ class Builder:
     def table(self, caption, rows, unit=None):
         self.tbl += 1
         prefix = f"附录{self.appendix_no}" if self.appendix_no else ""
-        self.para("tbl_caption", f"{prefix}表{self.tbl} {caption or ''}".rstrip(), inline=False)
+        self.para("tbl_caption", f"{prefix}表{self.tbl} {caption or ''}".rstrip())
         if unit:
             self.para("tbl_unit", unit)   # 排版时去掉“单位”二字、靠右
         if not caption:
@@ -483,18 +522,23 @@ class Builder:
                         sec = "appendix"
                         self.appendix_no += 1
                         self.fig = self.tbl = self.eq = 0
-                        self.para("appendix_heading", title, inline=False)
+                        a = re.match(r"^附\s*录\s*([0-9A-Za-z一二三四五六七八九十]{0,3})\s*[:：、.．]?\s*(.*)$", title)
+                        self.para("appendix_heading", "附录" + a.group(1), inline=False)
+                        if a.group(2):         # “# 附录1 调查问卷”：附录标题另起一行（规范）
+                            self.para("appendix_title", a.group(2))
                     elif key in ("致谢", "谢辞"):
                         sec = "ack"
                         self.appendix_no = 0
                         self.para("ack_heading", "致　谢", inline=False)
                     else:
                         sec = "body"
-                        self.para("h1", title, inline=False)
+                        self.para("h1", title)
                 elif sec == "body" and lv in (2, 3):
-                    self.para("h%d" % lv, title, inline=False)
+                    self.para("h%d" % lv, title)
+                elif sec == "appendix" and lv == 2 and self.blocks[-1].role == "appendix_heading":
+                    self.para("appendix_title", title)
                 elif sec == "appendix" and lv == 2:
-                    self.para("appendix_title", title, inline=False)
+                    self.para("app_sub", title)
                 else:
                     self.para("body", title)   # 四级及以下标题：按规范用常规小四宋体
                 continue
@@ -538,7 +582,7 @@ class Builder:
                 rows = []
                 i -= 1
                 while i < len(lines) and lines[i].strip().startswith("|"):
-                    cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                    cells = split_row(lines[i])
                     if not all(re.fullmatch(r":?-{2,}:?", c) for c in cells):
                         rows.append(cells)
                     i += 1
@@ -564,7 +608,9 @@ class Builder:
         unused = [k for k in self.footnotes if k not in self.used_notes]
         if unused:
             self.rep.warn(f"脚注 {'、'.join(f'[^{k}]' for k in unused)} 定义了但正文里没有用到，没有输出")
-        return xf.format_document(self.doc, self.blocks, self.rep)
+        blocks = xf.format_document(self.doc, self.blocks, self.rep)
+        xf.italic_variables(blocks, self.rep)
+        return blocks
 
 
 def main():

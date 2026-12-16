@@ -51,22 +51,29 @@ GREEK = {
 SYMBOLS = {
     # 运算符与关系
     "cdot": "⋅", "times": "×", "div": "÷", "pm": "±", "mp": "∓", "ast": "∗", "star": "⋆", "circ": "∘",
-    "bullet": "∙", "oplus": "⊕", "otimes": "⊗", "odot": "⊙",
+    "bullet": "∙", "oplus": "⊕", "otimes": "⊗", "odot": "⊙", "ominus": "⊖", "oslash": "⊘", "uplus": "⊎",
+    "sqcup": "⊔", "sqcap": "⊓", "dagger": "†", "ddagger": "‡",
     "leq": "≤", "le": "≤", "geq": "≥", "ge": "≥", "neq": "≠", "ne": "≠", "approx": "≈", "equiv": "≡",
     "sim": "∼", "simeq": "≃", "cong": "≅", "propto": "∝", "ll": "≪", "gg": "≫", "doteq": "≐",
-    "leqslant": "⩽", "geqslant": "⩾",
+    "leqslant": "⩽", "geqslant": "⩾", "succ": "≻", "prec": "≺", "succeq": "⪰", "preceq": "⪯", "lesssim": "≲",
+    "gtrsim": "≳", "asymp": "≍", "triangleq": "≜", "coloneqq": "≔", "models": "⊨", "vdash": "⊢", "nmid": "∤",
     "in": "∈", "notin": "∉", "ni": "∋", "subset": "⊂", "supset": "⊃", "subseteq": "⊆", "supseteq": "⊇",
     "cup": "∪", "cap": "∩", "setminus": "∖", "emptyset": "∅", "varnothing": "∅",
     "forall": "∀", "exists": "∃", "neg": "¬", "lnot": "¬", "land": "∧", "wedge": "∧", "lor": "∨", "vee": "∨",
     "to": "→", "rightarrow": "→", "leftarrow": "←", "gets": "←", "leftrightarrow": "↔", "Rightarrow": "⇒",
     "Leftarrow": "⇐", "Leftrightarrow": "⇔", "implies": "⇒", "iff": "⇔", "mapsto": "↦", "uparrow": "↑",
-    "downarrow": "↓", "longrightarrow": "⟶", "Longrightarrow": "⟹",
+    "downarrow": "↓", "longrightarrow": "⟶", "Longrightarrow": "⟹", "longleftarrow": "⟵", "Longleftarrow": "⟸",
+    "longleftrightarrow": "⟷", "Longleftrightarrow": "⟺", "longmapsto": "⟼", "hookrightarrow": "↪",
+    "rightleftharpoons": "⇌", "nearrow": "↗", "searrow": "↘", "nwarrow": "↖", "swarrow": "↙", "updownarrow": "↕",
     "infty": "∞", "partial": "∂", "nabla": "∇", "prime": "′", "angle": "∠", "perp": "⊥", "parallel": "∥",
     "mid": "∣", "triangle": "△", "therefore": "∴", "because": "∵", "degree": "°",
-    "ldots": "…", "dots": "…", "cdots": "⋯", "vdots": "⋮", "ddots": "⋱",
+    "ldots": "…", "dots": "…", "cdots": "⋯", "vdots": "⋮", "ddots": "⋱", "dotsc": "…", "dotso": "…",
+    "dotsb": "⋯", "dotsm": "⋯", "dotsi": "⋯", "colon": ":", "top": "⊤", "intercal": "⊤", "bot": "⊥", "nexists": "∄",
+    "complement": "∁", "square": "□", "Box": "□", "blacksquare": "■", "checkmark": "✓", "imath": "ı", "jmath": "ȷ",
     "hbar": "ℏ", "ell": "ℓ", "Re": "ℜ", "Im": "ℑ", "aleph": "ℵ",
     "langle": "⟨", "rangle": "⟩", "lceil": "⌈", "rceil": "⌉", "lfloor": "⌊", "rfloor": "⌋",
-    "vert": "|", "Vert": "‖", "lbrace": "{", "rbrace": "}",
+    "vert": "|", "Vert": "‖", "lvert": "|", "rvert": "|", "lVert": "‖", "rVert": "‖", "lbrace": "{", "rbrace": "}",
+    "lbrack": "[", "rbrack": "]",
 }
 
 # \not 后面的关系符：用现成的否定符号（组合用的 U+0338 在 Cambria Math 里显示成“=/”）
@@ -85,26 +92,31 @@ FUNCS = {"sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan",
 
 ACCENTS = {"hat": "\u0302", "widehat": "\u0302", "tilde": "\u0303", "widetilde": "\u0303", "bar": "\u0305",
            "vec": "\u20D7", "dot": "\u0307", "ddot": "\u0308", "check": "\u030C", "breve": "\u0306",
-           "acute": "\u0301", "grave": "\u0300", "overrightarrow": "\u20D7"}
+           "acute": "\u0301", "grave": "\u0300", "overrightarrow": "\u20D7", "overleftarrow": "\u20D6",
+           "mathring": "\u030A", "dddot": "\u20DB"}
+# 上面（下面）可以写字的长箭头、长等号：\xrightarrow[下]{上}
+ARROWS = {"xrightarrow": "→", "xleftarrow": "←", "xleftrightarrow": "↔", "xRightarrow": "⇒", "xLeftarrow": "⇐",
+          "xlongequal": "="}
 
-SPACES = {",": "\u2009", ":": "\u2005", ";": "\u2005", " ": " ", "quad": "\u2003", "qquad": "\u2003\u2003",
+SPACES = {",": "\u2009", ":": "\u2005", ">": "\u2005", ";": "\u2005", " ": " ", "quad": "\u2003", "qquad": "\u2003\u2003",
           "enspace": "\u2002", "thinspace": "\u2009", "!": ""}
 
 ESCAPED = {"{": "{", "}": "}", "%": "%", "$": "$", "&": "&", "#": "#", "_": "_", "|": "‖"}
 
 # 括号命令（\left\langle 之类）
 DELIM_CMD = {"langle": "⟨", "rangle": "⟩", "lceil": "⌈", "rceil": "⌉", "lfloor": "⌊", "rfloor": "⌋",
-             "vert": "|", "Vert": "‖", "lbrace": "{", "rbrace": "}", "{": "{", "}": "}", "|": "‖"}
+             "vert": "|", "Vert": "‖", "lbrace": "{", "rbrace": "}", "{": "{", "}": "}", "|": "‖",
+             "lvert": "|", "rvert": "|", "lVert": "‖", "rVert": "‖", "lbrack": "[", "rbrack": "]"}
 
 FONT_CMDS = {"mathrm": "p", "rm": "p", "operatorname": "p", "mathbf": "b", "bf": "b", "boldsymbol": "bi",
-             "bm": "bi", "mathit": "i", "mathsf": "p", "mathtt": "p", "mathbb": "double-struck",
-             "mathcal": "script", "mathscr": "script", "mathfrak": "fraktur"}
+             "bm": "bi", "pmb": "bi", "mathit": "i", "mathsf": "p", "mathtt": "p", "mathbb": "double-struck",
+             "mathds": "double-struck", "mathbbm": "double-struck", "mathcal": "script", "mathscr": "script", "mathfrak": "fraktur"}
 TEXT_CMDS = {"text", "textrm", "mbox", "textnormal", "textit", "textbf", "hbox"}
 
 # 公式里遇到这些就算一个“项”结束了（求和号、函数作用范围到这里为止）
 TERM_BREAK = set("+-=<>,;") | {"−", "±", "∓", "≤", "≥", "≠", "≈", "≡", "∼", "≃", "≅", "∝", "→", "←", "↔",
                                 "⇒", "⇐", "⇔", "⩽", "⩾", "∈", "∉", "⊂", "⊃", "⊆", "⊇", "≪", "≫", "↦", "⟶",
-                                "⟹", "\u2003"}
+                                "⟹", "\u2003", "≻", "≺", "⪰", "⪯", "≲", "≳", "≍", "≜", "≔", "⟵", "⟸", "⟷", "⟺", "⟼"}
 
 STOP_TOKENS = ("}", "&", "\\\\", "\\right", "\\end", "\\middle")   # 结束当前一串项的记号（不消耗）
 
@@ -113,7 +125,7 @@ CJK = re.compile(r"[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF\u3000-\u303F“”�
 
 # ───────────────────────── 词法 ─────────────────────────
 
-_TOKEN = re.compile(r"\\[A-Za-z]+\*?|\\.|\d+(?:\.\d+)?|\s+|.", re.S)
+_TOKEN = re.compile(r"\\(?:operatorname|tag|hspace)\*|\\[A-Za-z]+|\\.|\d+(?:\.\d+)?|\s+|.", re.S)
 
 
 def tokenize(src):
@@ -184,7 +196,20 @@ class Parser:
             items = self.expr(stop={"}"}, font=font)
             self.expect("}")
             return items
-        return self.atom_with_scripts(font=font)
+        # 不带花括号：只取一个记号（\hat\beta_1 的帽子只盖 β，\frac12 是二分之一）
+        if re.match(r"\d.", t):
+            self.toks[self.i] = t[1:]
+            return [Run(t[0], sty=_sty(font, t[0]), scr=_scr(font))]
+        return self.single(font)
+
+    def single(self, font=None):
+        """一个记号对应的项（列表）。求和号、函数名单独出现在上下标或参数里时，只当一个符号。"""
+        a = self.atom(font=font)
+        if isinstance(a, Node) and a.kind == "naryop":
+            a = Run(a.a["chr"])
+        elif isinstance(a, Node) and a.kind in ("limop", "funcop"):
+            a = list(a.a["items"])
+        return a if isinstance(a, list) else [] if a is None else [a]
 
     def raw_arg(self):
         """读 {…} 原样文本（\\text、\\begin 的环境名用）。"""
@@ -261,8 +286,12 @@ class Parser:
             if len(base_items) == 1 and isinstance(base_items[0], Run) and base_items[0].text == "e" \
                     and base_items[0].sty is None and not base_items[0].nor:
                 base_items[0].sty = "p"
-            if len(sup) == 1 and isinstance(sup[0], Run) and sup[0].text == "T" and sup[0].sty is None:
-                sup[0].sty = "p"
+            if len(sup) == 1 and isinstance(sup[0], Run) and (sup[0].text == "T" and sup[0].sty is None
+                                                              or sup[0].text == "⊤"):
+                sup[0].text, sup[0].sty = "T", "p"          # 转置写成 \top 的也换成规范要求的正体 T
+        if sub is not None and len(base_items) == 1 and isinstance(base_items[0], Run) and base_items[0].text == "π" \
+                and font is None:
+            base_items[0].sty = None                        # 带下标的 π（如通胀率 π_t）是变量，不是圆周率
         if sub is not None and sup is not None:
             return Node("subsup", e=base_items, sub=sub, sup=sup)
         if sub is not None:
@@ -278,8 +307,7 @@ class Parser:
             return items
         if t is None:
             raise LatexError("^ 或 _ 后面缺少内容")
-        a = self.atom()
-        return a if isinstance(a, list) else [a]
+        return self.single()
 
     def finish_operator(self, node, font):
         """求和/积分/极限/函数名：先读上下限，再读作用范围。"""
@@ -298,13 +326,13 @@ class Parser:
             if node.a["chr"] in INTEGRALS:
                 _upright_differentials(e)
             return Node("nary", chr=node.a["chr"], loc=node.a.get("loc"), sub=sub, sup=sup, e=e)
-        name = node.a["name"]
+        items = node.a["items"]
         if node.kind == "limop":
-            fname = [Node("limlow", e=[Run(name, sty="p")], lim=sub)] if sub else [Run(name, sty="p")]
+            fname = [Node("limlow", e=items, lim=sub)] if sub else items
             if sup:
                 fname = [Node("sup", e=fname, sup=sup)]
             return Node("func", fname=fname, e=self.expr(font=font, term=True))
-        fname = [Run(name, sty="p")]
+        fname = items
         if sub and sup:
             fname = [Node("subsup", e=fname, sub=sub, sup=sup)]
         elif sub:
@@ -313,6 +341,9 @@ class Parser:
             fname = [Node("sup", e=fname, sup=sup)]
         arg = self.atom_with_scripts(font=font) if self.peek() not in (None, "}", "&", "\\\\", "\\right") else None
         e = [] if arg is None else (arg if isinstance(arg, list) else [arg])
+        while e and not (isinstance(e[-1], Node) and e[-1].kind == "d") and self.peek() in ("(", "[", "\\left"):
+            got = self.atom_with_scripts(font=font)        # ln L(ψ)：括号跟着 L，一起算自变量
+            e = e + (got if isinstance(got, list) else [got])
         return Node("func", fname=fname, e=e)
 
     def paren(self, open_, close, font):
@@ -366,9 +397,31 @@ class Parser:
         if name in NARY:
             return Node("naryop", chr=NARY[name], loc=None)
         if name in LIMFUNC:
-            return Node("limop", name=name)
+            return Node("limop", items=[Run(name, sty="p")])
         if name in FUNCS:
-            return Node("funcop", name=name)
+            return Node("funcop", items=[Run(name, sty="p")])
+        if name in ("operatorname*", "mathop"):            # 上下限写在名字的正下方、正上方
+            return Node("limop", items=self.arg(font="p"))
+        if name in ARROWS:
+            low, up = self.optional(), self.arg()
+            node = Node("arrow", chr=ARROWS[name], e=up or [Run("\u2003")])
+            return Node("limlow", e=[node], lim=low) if low else node
+        if name in ("overset", "stackrel", "underset"):
+            mark, base = self.arg(font), self.arg(font)
+            return Node("limlow" if name == "underset" else "limupp", e=base, lim=mark)
+        if name == "substack":
+            self.expect("{")
+            rows = [self.expr(stop={"}"}, font=font)]
+            while self.peek() == "\\\\":
+                self.next()
+                rows.append(self.expr(stop={"}"}, font=font))
+            self.expect("}")
+            return Node("eqarr", rows=rows)
+        if name == "boxed":
+            return self.arg(font)
+        if name in ("hspace", "hspace*", "phantom"):
+            self.raw_arg()
+            return Run("\u2005")
         if name in ("frac", "dfrac", "tfrac", "cfrac"):
             num, den = self.arg(font), self.arg(font)
             _upright_d_fraction(num, den)
@@ -396,19 +449,18 @@ class Parser:
             return self.left(font)
         if name == "begin":
             return self.environment(font)
-        if name in ("displaystyle", "textstyle", "limits", "nolimits", "nonumber", "notag", "label", "tag"):
-            if name in ("label", "tag"):
+        if name in ("displaystyle", "textstyle", "limits", "nolimits", "nonumber", "notag", "label", "tag", "tag*", "hline"):
+            if name in ("label", "tag", "tag*"):
                 self.raw_arg()
             return None
-        if name in ("big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr"):
+        if name in ("big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr", "bigm", "Bigm", "Biggl",
+                    "Biggr"):
             return None   # 尺寸提示，交给 Word
         if name == "not":
             nxt = self.atom(font)
             if isinstance(nxt, Run):
                 nxt.text = NEGATED.get(nxt.text, nxt.text + "\u0338")
             return nxt
-        if name in ("mathop",):
-            return self.arg(font="p")
         if self.unknown is not None:
             self.unknown.append("\\" + name)
             return Run("\\" + name, sty="p")
@@ -668,6 +720,13 @@ def _node_xml(n, parent):
         b = _el("bar", parent)
         _el("pos", _el("barPr", b), val=a["pos"])
         _box(b, "e", a["e"])
+    elif k == "arrow":             # 字在箭头上方，箭头随字的宽度伸长
+        e = _el("e", _el("box", parent))
+        g = _el("groupChr", e)
+        pr = _el("groupChrPr", g)
+        _el("chr", pr, val=a["chr"])
+        _el("vertJc", pr, val="bot")
+        _box(g, "e", a["e"])
     elif k == "groupchr":
         g = _el("groupChr", parent)
         pr = _el("groupChrPr", g)
@@ -706,6 +765,7 @@ TEXT_FONT = "Times New Roman"
 FUNCTIONS = {"sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh", "log", "ln",
              "lg", "exp", "lim", "max", "min", "sup", "inf", "arg", "argmax", "argmin", "det", "dim", "ker", "gcd", "mod",
              "sgn", "sign", "tr", "rank", "diag", "Re", "Im", "Pr", "Var", "Cov", "softmax", "sigmoid"}
+FUNC_PREFIX = re.compile(r"(?:ln|log|lg|exp)(?=[A-Z])")          # 和后面的变量写在一起的函数名
 _LETTER = re.compile(r"[A-Za-z\u0370-\u03ff]")
 _PIECES = re.compile(r"[A-Za-z]+|[\u0370-\u03ff]+|\d+(?:\.\d+)?|[^A-Za-z\u0370-\u03ff\d]+")
 
@@ -761,8 +821,9 @@ def _in_integral(r):
 
 def _upright_at(r, text, names):
     """这个 run 里哪些位置的字母要用正体：π、转置 T、自然底数 e、微分号 d、函数名、缩写（names）。"""
-    up = {k for k, c in enumerate(text) if c == "π"}
     parent = r.getparent()
+    based = text == "π" and parent.tag == M("e") and parent.getparent().tag in (M("sSub"), M("sSubSup"))
+    up = {k for k, c in enumerate(text) if c == "π" and not based}     # 带下标的 π（通胀率 π_t）是变量
     alone = len(parent.findall(M("r"))) == 1 and all(c.tag in (M("r"), M("ctrlPr"), M("argPr")) for c in parent)
     if text == "T" and parent.tag == M("sup") and alone and parent.getparent().tag in (M("sSup"), M("sSubSup")):
         up.add(0)                          # 求和号上限的 T（parent 是 nary）是变量，不算转置
@@ -777,8 +838,13 @@ def _upright_at(r, text, names):
             if first == ["d", "d"] and r is parent.find(M("r")):
                 up.add(0)
     for m in re.finditer(r"[A-Za-z]{2,}", text):
-        if m.group(0) in names or m.group(0) in FUNCTIONS:
-            up |= set(range(*m.span()))
+        a, z = m.span()
+        fn = FUNC_PREFIX.match(m.group(0)) if m.group(0) not in names else None
+        if fn:                             # lnGDP：ln 正体，后面的按变量（或缩写）算
+            up |= set(range(a, a + fn.end()))
+            a += fn.end()
+        if text[a:z] in names or text[a:z] in FUNCTIONS:
+            up |= set(range(a, z))
     return up
 
 
@@ -809,6 +875,9 @@ def conform(om, names=()):
             if rf is not None and rf.get(Wq("ascii")) not in (None, TEXT_FONT):
                 rf.set(Wq("ascii"), TEXT_FONT)
                 rf.set(Wq("hAnsi"), TEXT_FONT)
+            i = r.find(Wq("rPr") + "/" + Wq("i"))
+            if i is not None and text in ("T", "e", "π") and _upright_at(r, text, ()):     # 规范点名用正体的，手工设成斜体也改回来
+                i.getparent().remove(i)
             continue
         if not re.search(r"[A-Za-z\u0370-\u03ff\d]", text) or rp is not None and rp.find(M("scr")) is not None:
             continue
@@ -874,6 +943,32 @@ def parse(src, unknown=None):
     return items
 
 
+def flat_text(el):
+    """公式大致占的横向文字（估列宽用）：分式取分子分母里长的一个，上下限取最宽的一个，其余顺着接起来。"""
+    tag = etree.QName(el).localname
+    if tag in ("rPr", "ctrlPr") or tag.endswith("Pr") and tag != "dPr":
+        return ""
+    if tag == "t":
+        return el.text or ""
+    parts = {}
+    for c in el:
+        parts.setdefault(etree.QName(c).localname, []).append(flat_text(c))
+    one = lambda k: "".join(parts.get(k, []))
+    if tag == "f":
+        return max(one("num"), one("den"), key=len)
+    if tag in ("limLow", "limUpp"):
+        return max(one("e"), one("lim"), key=len)
+    if tag == "nary":
+        return max("∑", one("sub"), one("sup"), key=len) + one("e")
+    if tag == "sSubSup":
+        return one("e") + max(one("sub"), one("sup"), key=len)
+    if tag in ("m", "eqArr"):
+        return max(parts.get("mr" if tag == "m" else "e", [""]), key=len)
+    if tag == "d":
+        return "(" + "".join(flat_text(c) for c in el.findall(M("e"))) + ")"
+    return re.sub(r"\s+", "", "".join(flat_text(c) for c in el))
+
+
 def latex_to_omath(src, unknown=None):
     """unknown：传一个列表，就容忍不认识的命令（原样放进公式，命令名记进列表，由调用方提示）。"""
     om = _el("oMath")
@@ -888,6 +983,8 @@ def latex_to_omath(src, unknown=None):
             items = parse("\\begin{aligned}" + src + "\\end{aligned}", unknown)
         else:
             raise
+    except Exception as e:          # 没料到的写法：按“没认出”处理（原样放进公式并提示），不能让整篇生成中断
+        raise LatexError(f"没能转换：{e}") from e
     _items_xml(items, om)
     return om
 
@@ -929,6 +1026,9 @@ def text_to_latex(segments):
         if not text:
             continue
         if va in ("superscript", "subscript"):
+            word = re.search(r"[A-Za-z]{2,}$", out[-1]) if out else None
+            if word:                       # Entre 加下标 it：下标属于整个词，不是只挂在最后一个字母上
+                out[-1] = out[-1][:word.start()] + "{" + word.group(0) + "}"
             out.append(("^" if va == "superscript" else "_") + "{" + _esc(text) + "}")
         else:
             out.append(_esc(text))

@@ -219,10 +219,19 @@ _PLACEHOLDER = re.compile(r"^(?:题目内容|可能存在的次段题目|姓名�
 
 
 def _lines(b):
-    """封面上一个块的文字行：段落是一行；表格每行把各格连起来（如“论文题目：”|“题目”）。"""
-    if b.kind == "tbl":
-        return ["".join(xf.para_text(p) for p in tr.iter(W("p"))) for tr in b.el.findall(W("tr"))]
-    return [xf.para_text(b.el)]
+    """封面上一个块的文字行：段落是一行；表格每行把各格连起来（如“论文题目：”|“题目”）。
+    题目和副标题写在同一格、同一段里（分两段或用软回车隔开）的，副标题单独算一行。"""
+    out = []
+    for ps in ([list(tr.iter(W("p"))) for tr in b.el.findall(W("tr"))] if b.kind == "tbl" else [[b.el]]):
+        cur = ""
+        for p in ps:
+            for ln in xf.para_lines(p) if p.find(".//" + W("br")) is not None else [xf.para_text(p)]:
+                if xf.SUBTITLE.match(ln) and norm(cur):
+                    out.append(cur)
+                    cur = ""
+                cur += ln
+        out.append(cur)
+    return out
 
 
 def parse(blocks):

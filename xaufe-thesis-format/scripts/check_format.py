@@ -47,6 +47,18 @@ def norm(s):
     return re.sub(r"[\s　 ]+", "", s or "")
 
 
+_UNITS = {"pt": 20, "in": 1440, "cm": 1440 / 2.54, "mm": 144 / 2.54, "pi": 240, "pc": 240}
+
+
+def tw(v, default=0):
+    """长度换成缇：“400”或带单位的“20pt”“1cm”（Word 两种写法都认）。"""
+    m = re.fullmatch(r"\s*(-?[\d.]+)\s*(pt|in|cm|mm|pi|pc)?\s*", str(v)) if v is not None else None
+    return round(float(m.group(1)) * _UNITS.get(m.group(2), 1)) if m else default
+
+
+_LEN = {"before", "after", "line", "left", "right", "start", "end", "firstLine", "hanging"}
+
+
 class Doc:
     def __init__(self, path):
         z = zipfile.ZipFile(path)
@@ -114,10 +126,11 @@ class Doc:
                 continue
             sp = lv.find(W + "spacing")
             if sp is not None:
-                out["spacing"].update({k.split("}")[1]: v for k, v in sp.attrib.items()})
+                out["spacing"].update({k.split("}")[1]: str(tw(v)) if k.split("}")[1] in _LEN else v for k, v in sp.attrib.items()})
             ind = lv.find(W + "ind")
             if ind is not None:
-                d = {k.split("}")[1]: v for k, v in ind.attrib.items()}
+                d = {{"start": "left", "end": "right"}.get(k.split("}")[1], k.split("}")[1]):
+                     str(tw(v)) if k.split("}")[1] in _LEN else v for k, v in ind.attrib.items()}
                 if "firstLine" in d and "firstLineChars" not in d:
                     out["ind"].pop("firstLineChars", None)
                 if "hanging" in d:
@@ -126,11 +139,34 @@ class Doc:
                 out["ind"].update(d)
             jc = lv.find(W + "jc")
             if jc is not None:
-                out["jc"] = jc.get(W + "val")
+                out["jc"] = {"start": "left", "end": "right"}.get(jc.get(W + "val"), jc.get(W + "val"))
             ol = lv.find(W + "outlineLvl")
             if ol is not None:
                 out["outline"] = int(ol.get(W + "val"))
         return out
+
+    def first_row_line(self, tbl):
+        """表格样式里“首行”条件格式画的表头下线（Word 自带、学生自建的三线表样式常这样画）。"""
+        ts = tbl.find(W + "tblPr/" + W + "tblStyle")
+        look = tbl.find(W + "tblPr/" + W + "tblLook")
+        if ts is None or look is not None and (look.get(W + "firstRow") in ("0", "false") or look.get(W + "firstRow") is None
+                                               and look.get(W + "val") and not int(look.get(W + "val"), 16) & 0x20):
+            return None
+        out = None
+        for s in self.chain(ts.get(W + "val")):
+            for c in s.findall(W + "tblStylePr"):
+                if c.get(W + "type") == "firstRow":
+                    e = c.find(W + "tcPr/" + W + "tcBorders/" + W + "bottom")
+                    out = e if e is not None else out
+        return out
+
+    def numbered(self, p):
+        """段落有没有自动编号（直接设的或样式带的）。"""
+        for pr in [p.find(W + "pPr")] + [s.find(W + "pPr") for s in self.chain(self.pstyle(p))[::-1]]:
+            n = pr.find(W + "numPr/" + W + "numId") if pr is not None else None
+            if n is not None:
+                return n.get(W + "val") != "0"
+        return False
 
     def rpr(self, p, r):
         levels = [self.dd_r] + [s.find(W + "rPr") for s in self.chain(self.pstyle(p))]
@@ -260,6 +296,8 @@ class Checker:
         sp = pp["spacing"]
         if line is not None:
             got = (int(sp.get("line", 240)), sp.get("lineRule", "auto"))
+            if got[0] and any(abs(got[0] - line) <= 1 and got[1] == r for r in ([rule] if isinstance(rule, str) else rule)):
+                got = (line, got[1])
             want = [(line, r) for r in ([rule] if isinstance(rule, str) else rule)]
             if got not in want:
                 self.bad(where, f"行距 {got}，应为 {want}")
@@ -267,8 +305,11 @@ class Checker:
             ind = pp["ind"]
             chars = ind.get("firstLineChars")
             val = int(chars) / 100 if chars is not None else int(ind.get("firstLine", 0)) / 240
-            if abs(val - first) > 0.05 or int(ind.get("left", 0) or 0) != 0 and first == 0:
+            left = int(ind.get("left", 0) or 0)
+            if abs(val - first) > 0.05:
                 self.bad(where, f"首行缩进 {val} 字符，应为 {first}")
+            elif left > 100:
+                self.bad(where, f"整段左缩进了 {left / 567:.1f} 厘米" + ("（规范：标题左顶格）" if first == 0 else "，正文不加左缩进"))
         if before_lines is not None and int(sp.get("beforeLines", 0)) != before_lines * 100:
             self.bad(where, f"段前 {sp.get('beforeLines')}，应为 {before_lines} 行")
         if after_lines is not None and int(sp.get("afterLines", 0)) != after_lines * 100:
@@ -327,6 +368,25 @@ def eq_layout(tbl):
     return any(tbl.find(".//" + x) is not None for x in (q("m:oMath"), W + "object", W + "pict", W + "drawing"))
 
 
+def formula_layout(tbl):
+    """排公式用的表格（不是数据表）：不超过 3 行，每格要么只有公式，要么只有编号（n），要么空着。"""
+    rows = tbl.findall(W + "tr")
+    if not rows or len(rows) > 3 or tbl.find(".//" + q("m:oMath")) is None and tbl.find(".//" + W + "object") is None:
+        return False
+    for tr in rows:
+        n_eq = 0
+        for tc in tr.findall(W + "tc"):
+            t = norm("".join(x.text or "" for x in tc.iter(W + "t")))
+            eq = tc.find(".//" + q("m:oMath")) is not None or tc.find(".//" + W + "object") is not None
+            n_eq += eq
+            if eq and t and not re.fullmatch(r"[,，。.;；]", t) \
+                    or not eq and t and not re.fullmatch(r"[（(](附录\d+[-－]|[A-Z][-－.]?)?\d+([.\-－—–]\d+)?[)）]", t):
+                return False
+        if n_eq != 1:
+            return False
+    return True
+
+
 def has_pic(p):
     return any(etree.QName(e).localname in ("pic", "imagedata", "chart", "wpc", "wgp", "group")
                for e in p.iter() if isinstance(e.tag, str)) or p.find(".//" + W + "object") is not None
@@ -375,9 +435,15 @@ def is_code(d, p):
 
 
 # —— 先文后图、先文后表：图N、表N、附录N图/表M 在它前面的正文里按编号提到过 ——
-CAPTION = re.compile(r"^(?:附录\s*([0-9A-Za-z一二三四五六七八九十]{1,3})\s*[-－]?\s*)?(续?)(图|表)\s*(\d+)(?![\d.．\-－])")
-CITE_LABEL = re.compile(r"(?:附录\s*([0-9A-Za-z一二三四五六七八九十]{1,3})\s*[-－—]?\s*)?(图|表)\s*(\d+)(?![\d.．])")
-CITE_MORE = re.compile(r"\s*(以及|、|，|,|和|与|及|或|至|到|~|～|—|–|-)\s*(?:(图|表)\s*)?(\d+)(?![\d.．])")
+_NO = r"(\d+(?:[.．\-－—–]\d+)?|[A-Z][.．\-－—–]?\d+)"         # 12；分章编号 3-1、3.1；附录里的 B-1
+CAPTION = re.compile(r"^(?:附录\s*([0-9A-Za-z一二三四五六七八九十]{1,3})\s*[-－]?\s*|附)?(续?)(图|表)\s*" + _NO + r"(?![\d.．\-－])")
+CITE_LABEL = re.compile(r"(?:附录\s*([0-9A-Za-z一二三四五六七八九十]{1,3})\s*[-－—]?\s*)?(图|表)\s*" + _NO + r"(?![\d.．])")
+CITE_MORE = re.compile(r"\s*(以及|、|，|,|和|与|及|或|至|到|~|～|—|–|-)\s*(?:(图|表)\s*)?" + _NO + r"(?![\d.．年月%％])")
+
+
+def label_no(s):
+    """编号：顺序编号是整数，分章编号、字母编号统一成“3-1”“B-1”。"""
+    return int(s) if s.isdigit() else re.sub(r"^([A-Z])(?=\d)", r"\1-", re.sub(r"[.．－—–]", "-", s))
 
 
 def figure_table_mentions(text):
@@ -385,15 +451,16 @@ def figure_table_mentions(text):
     “图1、2”“图1和图2”“图1～图3”都认；“图12”不会算成“图1”；“附录1表1”不算正文的“表1”。"""
     out = set()
     for m in CITE_LABEL.finditer(text):
-        app, kind, n = m.group(1) or "", m.group(2), int(m.group(3))
+        app, kind, n = m.group(1) or "", m.group(2), label_no(m.group(3))
         out.add((app, kind, n))
         pos = m.end()
         while True:
             more = CITE_MORE.match(text, pos)
             if not more or more.group(2) and more.group(2) != kind:
                 break
-            k = int(more.group(3))
-            if more.group(1) in ("至", "到", "~", "～", "—", "–", "-") and n < k <= n + 50:
+            k = label_no(more.group(3))
+            if more.group(1) in ("至", "到", "~", "～", "—", "–", "-") and isinstance(n, int) and isinstance(k, int) \
+                    and n < k <= n + 50:
                 out.update((app, kind, x) for x in range(n + 1, k + 1))
             else:
                 out.add((app, kind, k))
@@ -412,6 +479,17 @@ def is_unit_line(items, i, n):
         k += 1
     return j >= 0 and k < len(items) and items[k][0] == "tbl" and items[j][0] == "p" \
         and re.match(r"^(附录\w{1,3}[\s\-－]*)?续?表\s*\d+", items[j][2].strip()) is not None
+
+
+def beside(items, i):
+    """第 i 段的上一项或下一项（跳过空段）是不是表格或图片。"""
+    for step in (-1, 1):
+        k = i + step
+        while 0 <= k < len(items) and items[k][0] == "p" and blank(items[k][1]):
+            k += step
+        if 0 <= k < len(items) and (items[k][0] == "tbl" or has_pic(items[k][1])):
+            return True
+    return False
 
 
 def check_unit_word(c, items, i, n, where):
@@ -463,7 +541,7 @@ def cited_numbers(s):
 # 前后是英文单词（“Model S”“A Survey”）、规范规定用正体的 d、e、T，以及常见的类别名、简称
 _VAR_JOIN = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./\\'’&@#*%^")
 _VAR_NOUN_AFTER = re.compile(
-    r"^\s?(股|语言|端|站|轮|类|级|型|版|盘|恤|光|射线|线|字|世代|位|档|公司|企业|集团|银行|医院|大学|学院|学校|"
+    r"^\s?(股|语言|代码|脚本|程序|软件|包|端|站|轮|类|级|型|版|盘|恤|光|射线|线|字|世代|位|档|公司|企业|集团|银行|医院|大学|学院|学校|"
     r"城市|省|市|县|区|镇|村|厂|国|方|组|队|班|卡|证|照|计划|方案|项目|产品|品牌|超|店|社区|小区|楼|栋|座|门|号|"
     r"系列|款|调|族|题|点|岗|部|科|局|股份|单元|区域|地块|(?:表示|为|是|代表)?(?:矩阵)?转置)")   # “T 表示转置”：规范用正体
 _VAR_NOUN_BEFORE = re.compile(
@@ -557,8 +635,9 @@ def narrow_columns(tbl):
 def formula_faults(d):
     """Word 公式里不合规范的地方：(字母数字不是 Times New Roman 的公式, 该用正体却是斜体的写法, 另设了字号的公式)。
     规范：“公式中的字体字号要与正文中的一致”；“圆周率π、自然底数e、矩阵转置T均应为正体”。"""
-    fonts, ital, sizes = [], [], []
+    fonts, ital, sizes, black = [], [], [], []
     for om in d.body.iter(q("m:oMath")):
+        heavy = []
         whole = "".join(x.text or "" for x in om.iter(q("m:t")))
         para = next(a for a in om.iterancestors() if a.tag == W + "p")
         bad_font = size = False
@@ -580,13 +659,26 @@ def formula_faults(d):
                 slanted = sty is None or "i" in (sty.get(q("m:val")) or "i")
             box = r.getparent()
             sup = etree.QName(box).localname == "sup" and etree.QName(box.getparent()).localname in ("sSup", "sSubSup")
+            if t == "π" and etree.QName(box).localname == "e" and etree.QName(box.getparent()).localname in ("sSub", "sSubSup"):
+                continue                # 带下标的 π（通胀率 π_t）是变量，不是圆周率
+            b = wr.find(W + "b") if wr is not None else None
+            heavy.append(b is not None and b.get(W + "val") not in ("0", "false") or sty is not None and not plain and (sty.get(q("m:val")) or "") in ("b", "bi"))
+            parent = etree.QName(box).localname
+            if slanted and t == "e" and parent == "e" and etree.QName(box.getparent()).localname == "sSup" and len(box.findall(q("m:r"))) == 1 \
+                    and not re.fullmatch(r"[\d\s*′']*", "".join(x.text or "" for x in box.getparent().find(q("m:sup")).iter(q("m:t")))):
+                ital.append("自然底数 e")         # e 的平方等多半是残差平方，不算
+            if slanted and t == "d" and ("∫" in whole + "".join(x.get(q("m:val")) or "" for x in om.iter(q("m:chr"))) or any(
+                    x.find(q("m:naryPr") + "/" + q("m:chr")) is None for x in om.iter(q("m:nary")))) and parent not in ("sub", "sup"):
+                ital.append("微分号 d")
             if slanted and ("π" in t or t == "T" and sup and len(box.findall(q("m:r"))) == 1):
                 ital.append("π" if "π" in t else "转置 T")
         if bad_font:
             fonts.append(whole)
         if size:
             sizes.append(whole)
-    return fonts, ital, sizes
+        if len(heavy) >= 3 and all(heavy):
+            black.append(whole)
+    return fonts, ital, sizes, black
 
 
 def formula_letters(d):
@@ -619,6 +711,9 @@ def upright_variables(d, p, letters=()):
             continue                                                    # 序号 a）、段首的 a.
         if re.search(r"[A-Za-z]{2,}\s$", before) or re.match(r"^\s[A-Za-z]{2,}", after):
             continue                                                    # 英文短语、型号
+        if ch in "deT" and (re.search(r"(微分|积分|自然底数|底数|转置|上标|正体)\S{0,4}\s?$", before)
+                            or re.match(r"^\s?(表示|为|是|代表)?(矩阵|向量)?(的)?(微分|自然底数|自然对数|转置)", after)):
+            continue                                                    # 规范点名用正体的微分号 d、自然底数 e、转置 T
         index = ch in letters and (ch.islower() or b0 == "第")              # 第 k 类、样本 x：下标、变量
         if not index and (_VAR_NOUN_AFTER.match(after) or _VAR_NOUN_BEFORE.search(before)):
             continue                                                    # A 股、C 语言、样本A、附录A
@@ -626,10 +721,35 @@ def upright_variables(d, p, letters=()):
     return hits
 
 
+APPX = re.compile(r"^附录[0-9A-Za-z一二三四五六七八九十]{0,3}$")
+NOTE = re.compile(r"^(附?注[:：]|注\d|资料来源|数据来源|来源[:：]|说明[:：])")
+
+
+def flat_body(el):
+    """正文里的段落、表格，按顺序；内容控件（Word 自带的“自动目录”就放在里面）里的也算。"""
+    for x in el:
+        if x.tag == W + "sdt":
+            inner = x.find(W + "sdtContent")
+            if inner is not None:
+                yield from flat_body(inner)
+        else:
+            yield x
+
+
+def ends_page(p):
+    """这一段后面是不是换页（分节符、手动分页符）。"""
+    return p.find(W + "pPr/" + W + "sectPr") is not None or any(b.get(W + "type") == "page" for b in p.iter(W + "br"))
+
+
+def starts_page(p):
+    b = p.find(W + "pPr/" + W + "pageBreakBefore")
+    return b is not None and b.get(W + "val") not in ("0", "false")
+
+
 def check(path, pdf=None, orig=None):
     d = Doc(path)
     c = Checker(d)
-    els = list(d.body)
+    els = list(flat_body(d.body))
     items = []   # (kind, el, text)
     for el in els:
         tag = etree.QName(el).localname
@@ -648,16 +768,16 @@ def check(path, pdf=None, orig=None):
     def is_h1(el, t):
         # 正文第一章：“1 绪论”，也认“第1章 绪论”“第一章”“一、绪论”（自己排的稿子常见，后面会按标题编号报出来）
         s = t.strip()
-        return (re.match(r"^1\s*\S", s) or re.match(r"^第\s*[1一]\s*[章部分]", s) or re.match(r"^一\s*[、.．]", s)) \
-            and d.ppr(el)["outline"] == 0 and not is_toc_entry(el)
+        return (re.match(r"^1\s*\S", s) or re.match(r"^第\s*[1一]\s*[章部分]", s) or re.match(r"^一\s*[、.．]", s)
+                or d.numbered(el)) and d.ppr(el)["outline"] == 0 and not is_toc_entry(el)
     for kind, el, t in items:
         n = norm(t)
         if kind == "p" and (is_toc_entry(el) or is_code(d, el)):
             pass
         elif kind == "p":
-            if n == "摘要":
+            if re.fullmatch(r"摘要[:：]?", n):
                 zone = "zh"
-            elif n.lower() == "abstract":
+            elif re.fullmatch(r"abstract[:：]?", n, re.I):
                 zone = "en"
             elif n == "目录":
                 zone = "toc"
@@ -665,13 +785,38 @@ def check(path, pdf=None, orig=None):
                 zone = "body"
             elif n == "参考文献":
                 zone = "refs"
-            elif re.match(r"^附录[0-9A-Za-z一二三四五六七八九十]{0,3}$", n):
+            elif APPX.match(n):
                 zone = "appendix"
             elif n == "致谢":
                 zone = "ack"
             elif "独创性" in n and "声明" in n:
                 zone = "decl"
         zones.append(zone)
+    # 摘要、Abstract 上方同一页的论文题目、副标题归摘要页
+    for key, z, long in (("摘要", "zh", 60), ("abstract", "en", 250)):
+        k = next((i for i, (kind, el, t) in enumerate(items) if kind == "p" and norm(t).lower().rstrip(":：") == key), None)
+        j, top = (k or 0) - 1, k
+        while k and j >= 0 and items[j][0] == "p" and not ends_page(items[j][1]):
+            el, n = items[j][1], norm(items[j][2])
+            if not blank(el):
+                if d.ppr(el)["jc"] != "center" or len(n) > long or "独创性" in n or n.endswith("。") \
+                        or z == "en" and CJK.search(n) or re.match(r"^(关键[词字]|key)", n, re.I):
+                    break
+                top = j
+            if starts_page(el):
+                break
+            j -= 1
+        for x in range(top or 0, k or 0):
+            zones[x] = z
+    # 标题没用标题样式的稿子：正文没有认出来，按“1 绪论”这样的短行找
+    loose = None
+    if "body" not in zones:
+        loose = next((i for i, (kind, el, t) in enumerate(items) if kind == "p" and zones[i] in ("toc", "en", "zh") and not is_toc_entry(el)
+                      and re.match(r"^\s*(1[\s　.．、]*[一-鿿]|第[1一]章|一、)", t) and len(norm(t)) <= 30 and not re.search(r"\d$|[。；，]$", norm(t))), None)
+        if loose is not None:
+            for x in range(loose, next((x for x in range(loose, len(items)) if zones[x] not in ("toc", "en", "zh")), len(items))):
+                zones[x] = "body"
+            c.bad(f"[body]“{norm(items[loose][2])[:14]}”", "标题没有用标题样式（大纲级别 1～3）：自动目录收不到它")
     # 声明标题常分两行（“西安财经大学”在上）：上面那行属于声明页，不算封面（论文没有封面时它是第一行）
     first_decl = next((i for i, z in enumerate(zones) if z == "decl"), None)
     if first_decl is not None:
@@ -698,15 +843,34 @@ def check(path, pdf=None, orig=None):
 
     # —— 页面 / 分节 / 页码 ——
     sects = [s for s in d.body.iter(W + "sectPr")]
+    rels = {r.get("Id"): r.get("Target") for r in etree.fromstring(d.z.read("word/_rels/document.xml.rels"))}
+
+    def part_xml(ref):
+        try:
+            return etree.fromstring(d.z.read("word/" + rels[ref.get(q("r:id"))].lstrip("/").removeprefix("word/")))
+        except KeyError:
+            return None
     for k, s in enumerate(sects):
         sz, mar = s.find(W + "pgSz"), s.find(W + "pgMar")
-        if (int(sz.get(W + "w")), int(sz.get(W + "h"))) != (11906, 16838) or sz.get(W + "orient") == "landscape":
+        if abs(tw(sz.get(W + "w")) - 11906) > 15 or abs(tw(sz.get(W + "h")) - 16838) > 15 or sz.get(W + "orient") == "landscape":
             c.bad(f"第{k + 1}节", f"纸张 {sz.get(W + 'w')}x{sz.get(W + 'h')}，应为 A4 纵向")
-        got = tuple(int(mar.get(W + a)) for a in ("top", "bottom", "left", "right"))
+        got = tuple(tw(mar.get(W + a)) for a in ("top", "bottom", "left", "right"))
         if any(abs(g - w) > 10 for g, w in zip(got, (1440, 1440, 1701, 1247))):
             c.bad(f"第{k + 1}节", f"页边距 {got}（twips），应为 上下2.54 左3 右2.2cm")
         for ref in s.findall(W + "headerReference"):
-            c.bad(f"第{k + 1}节", "有页眉（规范：无须加页眉）")
+            hx = part_xml(ref)
+            if hx is not None and (norm("".join(x.text or "" for x in hx.iter(W + "t"))) or has_pic(hx) or hx.find(".//" + W + "pBdr") is not None):
+                c.bad(f"第{k + 1}节", "有页眉（规范：无须加页眉）")
+        for ref in s.findall(W + "footerReference"):
+            fx = part_xml(ref)
+            for p in (fx.iter(W + "p") if fx is not None else []):
+                if "PAGE" not in "".join([x.text or "" for x in p.iter(W + "instrText")] + [x.get(W + "instr") or "" for x in p.iter(W + "fldSimple")]):
+                    continue
+                in_box = any(etree.QName(a).localname in ("txbxContent",) for a in p.iterancestors()) or p.find(W + "pPr/" + W + "framePr") is not None
+                if d.ppr(p)["jc"] != "center" and not in_box and not any(r.find(W + "tab") is not None for r in p.iter(W + "r")):
+                    c.bad(f"第{k + 1}节", "页码没有居中（规范：页码位置：页脚居中）")
+                if re.search(r"[-—–第页共/]", "".join(x.text or "" for x in p.iter(W + "t"))):
+                    c.bad(f"第{k + 1}节", "页码带了“-”“第…页”等字样（规范：用阿拉伯数字标注，摘要用罗马数字）")
         fp = s.find(W + "footnotePr/" + W + "numFmt")
         if fp is None or fp.get(W + "val") != "decimalEnclosedCircleChinese":
             c.bad(f"第{k + 1}节", "脚注编号格式不是 ①②③")
@@ -715,7 +879,6 @@ def check(path, pdf=None, orig=None):
         sec_of.append(k)
         if kind == "p" and el.find(W + "pPr/" + W + "sectPr") is not None:
             k += 1
-    rels = {r.get("Id"): r.get("Target") for r in etree.fromstring(d.z.read("word/_rels/document.xml.rels"))}
 
     def sec_fmt(zone_name):
         idx = next((i for i, z in enumerate(zones) if z == zone_name), None)
@@ -726,8 +889,8 @@ def check(path, pdf=None, orig=None):
         foot = s.find(W + "footerReference")
         has_page = False
         if foot is not None:
-            fx = d.z.read("word/" + rels[foot.get(q("r:id"))]).decode("utf8")
-            has_page = "PAGE" in fx
+            fx = part_xml(foot)
+            has_page = fx is not None and "PAGE" in etree.tostring(fx, encoding="unicode")
         return (pn.get(W + "fmt", "decimal") if pn is not None else None,
                 pn.get(W + "start") if pn is not None else None, has_page)
     exp = {"zh": ("upperRoman", "lowerRoman"), "toc": ("decimal",), "body": ("decimal",)}
@@ -740,8 +903,12 @@ def check(path, pdf=None, orig=None):
     r = sec_fmt("en")
     if r and sec_fmt("zh") and sects[sec_of[zones.index("en")]] is not sects[sec_of[zones.index("zh")]] and r[1] == "1":
         c.bad("页码[en]", "英文摘要页码应与中文摘要连续")
+    for z, name in (("refs", "参考文献"), ("appendix", "附录")):
+        r = sec_fmt(z)
+        if r and "body" in zones and sects[sec_of[zones.index(z)]] is not sects[sec_of[zones.index("body")]] and r[1] is not None:
+            c.bad(f"页码[{z}]", f"{name}的页码重新从 {r[1]} 编起（规范：页码从正文（含参考文献和附录）页开始标注，应接着正文排）")
     r = sec_fmt("front")
-    if r and r[0] is not None and "zh" in zones and sects[sec_of[zones.index("front")]] is not sects[sec_of[zones.index("zh")]]:
+    if r and (r[0] is not None or r[2]) and "zh" in zones and sects[sec_of[zones.index("front")]] is not sects[sec_of[zones.index("zh")]]:
         c.bad("页码[封面]", "封面/声明不应有页码")
 
     # —— 封面：题目三号黑体加粗；副标题四号黑体；姓名、学号、专业、班级、指导教师三号宋体 ——
@@ -767,18 +934,32 @@ def check(path, pdf=None, orig=None):
                 continue
             in_title = part == "title"
             cover_parts.add(part)
+            if part == "title" and not label:
+                p0 = next((p for p in cells[-1] if norm(text_of(p))), None)
+                r0 = next((r for r in runs_of(p0) if norm("".join(x.text or "" for x in r.findall(W + "t")))), None)
+                if r0 is not None and d.rpr(p0, r0)["sz"] == 14:
+                    c.bad(f"[封面]“{last[:12]}”", "副标题前没有破折号（规范：论文副标题用四号黑体，正标题下居中，文字前加破折号）")
+                    part = "sub"
             east, size, bold = want[part]
             for ps in cells:
                 for p in ps:
                     if norm(text_of(p)):
                         c.check_font(p, f"[封面]“{norm(text_of(p))[:12]}”", east, None, size, bold)
+                        if part == "sub" and d.ppr(p)["jc"] != "center":
+                            c.bad(f"[封面]“{norm(text_of(p))[:12]}”", "副标题没有居中（规范：论文副标题在正标题下居中）")
 
     if "info" in cover_parts and "title" not in cover_parts:
         c.bad("封面", "没有“论文题目：”一行（学校封皮模板有这一项）：封面多半没换成模板版式。"
                     "修正时用 --set 编号=cover_title 指定题目那一行后重跑")
 
     # —— 逐段 ——
+    first_text = {}
+    for i, (kind, el, t) in enumerate(items):
+        if kind == "p" and not blank(el):
+            first_text.setdefault(zones[i], i)
     ref_n = 0
+    cap_nums = {"图": [], "表": []}  # 正文图题、表题，按先后
+    pic_off, pic_float = [], []      # 没有居中的图片、浮动的图片
     narrow_tbl = []                  # 列宽分得不合适的表格
     code_like = []                   # 像代码却按正文排的段落：(下标, 文字)
     code_bad = []                    # 字体、字号、行距不对的代码段落：(文字, 问题)
@@ -792,20 +973,70 @@ def check(path, pdf=None, orig=None):
         if s.issues:
             code_bad.append((text_of(p).strip(), s.issues[0].lstrip(": ")))
     pic_eq = []     # 公式是图片的公式表格
+    eq_loose = []   # 行距加大的公式
+    eq_nums = []    # 公式编号：(分区, 编号所在的文字)
+    cell_off, note_no = [], []       # 表内文字不是五号宋体的表格；没有写“说明：”的表注
+    n_toc = 0
+    kw_count = {}
+
+    def prev_solid(i):
+        j = i - 1
+        while j >= 0 and items[j][0] == "p" and blank(items[j][1]):
+            j -= 1
+        return j if j >= 0 else None
+
+    def blanks_before(i):
+        """第 i 段上方的空行数；段前、段后间距够一行的也算一行。"""
+        n, j = 0, i - 1
+        while j >= 0 and items[j][0] == "p" and blank(items[j][1]) and not ends_page(items[j][1]):
+            n += 1
+            if starts_page(items[j][1]):
+                break
+            j -= 1
+        return n or int(spaced(i, "before") or j >= 0 and items[j][0] == "p" and spaced(j, "after"))
+
+    def spaced(i, side):
+        sp = d.ppr(items[i][1])["spacing"]
+        return max(int(sp.get(side, 0)) / 20, int(sp.get(side + "Lines", 0) or 0) / 100 * 15.6) >= 12
+
+    def check_note(p, where):
+        """表注：小五号宋体。"""
+        c.check_font(p, where, SONG, TNR, 9, allow_bold_runs=True)
     for i, (kind, el, t) in enumerate(items):
         z = zones[i]
         n = norm(t)
         where = f"[{z}]“{n[:14]}”"
         if kind == "tbl":
             cap = el.find(W + "tblPr/" + W + "tblCaption")
-            if cap is not None and cap.get(W + "val") == "XufeEquation" or (
-                    el.find(".//" + q("m:oMath")) is not None and len(el.findall(W + "tr")) <= 3) or eq_layout(el):
+            if cap is not None and cap.get(W + "val") == "XufeEquation" or formula_layout(el) or eq_layout(el):
                 c.counts["公式"] += len(el.findall(W + "tr"))
                 if el.find(".//" + q("m:oMath")) is None and el.find(".//" + W + "object") is None:
                     pic_eq.append("".join(x.text or "" for x in el.findall(W + "tr")[0].findall(W + "tc")[-1].iter(W + "t")).strip())
                 if z in ("body", "appendix"):
+                    if any(e.get(W + "val") not in ("none", "nil", None) for b in el.iter(W + "tblBorders", W + "tcBorders") for e in b):
+                        c.bad(where + "公式", "排公式的表格有框线（规范：公式和编号之间不加虚线）")
                     for tr in el.findall(W + "tr"):
+                        tcs = tr.findall(W + "tc")
                         lt = "".join(t.text or "" for t in tr.iter(W + "t"))
+                        at = next((k for k, tc in enumerate(tcs) if re.search(r"[（(](附录\d+[-－])?\d+([.\-－—–]\d+)?[)）]\s*$", "".join(
+                            x.text or "" for x in tc.iter(W + "t")))), None)
+                        mp = next((p for p in tr.iter(W + "p") if p.find(".//" + q("m:oMath")) is not None), None)
+                        if at is not None and (at != len(tcs) - 1 or tcs[at].find(".//" + q("m:oMath")) is not None):
+                            c.bad(where + "公式", f"编号“{lt.strip()[-8:]}”不在公式右边行末（规范：公式的编号加圆括号，放在公式右边行末）")
+                        sp = d.ppr(mp)["spacing"] if mp is not None else {}
+                        if sp.get("lineRule", "auto") == "auto" and int(sp.get("line", 240)) >= 330 or sp.get("lineRule") in ("exact", "atLeast") \
+                                and int(sp.get("line", 240)) > 480:
+                            eq_loose.append(lt.strip()[-8:])
+                        if mp is not None:
+                            mj = mp.find(".//" + q("m:oMathPara") + "/" + q("m:oMathParaPr") + "/" + q("m:jc"))
+                            mj = mj.get(q("m:val")) if mj is not None else "centerGroup" if mp.find(".//" + q("m:oMathPara")) is not None \
+                                else d.ppr(mp)["jc"]
+                            if mj not in ("center", "centerGroup"):
+                                c.bad(where + "公式", f"公式“{lt.strip()[-8:]}”没有居中（规范：公式另起一行，居中书写）")
+                        if at is not None:
+                            eq_nums.append((z, norm(lt)))
+                        if z == "appendix" and re.search(r"[（(]\d+[)）]\s*$", lt):
+                            c.bad(where + "公式", f"编号“{lt.strip()[-6:]}”前没有“附录1”字样（规范：附录中的图表公式另行编排序号，编号前加“附录1”字样）")
                         if z == "body" and re.search(r"[（(]\d+[.\-－—–]\d+[)）]\s*$", lt):
                             c.bad(where + "公式", f"编号“{lt.strip()[-8:]}”是分章编号：规范要求全文顺序编号（1）（2）…")
                         elif not re.search(r"[（(](附录\d+-)?\d+[)）]", lt):
@@ -821,6 +1052,8 @@ def check(path, pdf=None, orig=None):
                 for p in paras:
                     if not has_pic(p) and norm(text_of(p)):
                         c.counts["图题"] += 1
+                        if z == "body" and re.match(r"^图", norm(text_of(p))):
+                            cap_nums["图"].append(text_of(p).strip())
                         c.check_font(p, f"[{z}]“{norm(text_of(p))[:14]}”", HEI, TNR, 10.5)
                         c.check_para(p, f"[{z}]“{norm(text_of(p))[:14]}”", jc="center")
                 continue
@@ -839,14 +1072,24 @@ def check(path, pdf=None, orig=None):
                 if got != (400, "exact") and not (tall and got[1] != "exact"):
                     tbl_line.append((i, norm(text_of(p))[:10], got))
                     break
-            if el.find(".//" + q("m:oMath")) is not None \
-                    or el.find(".//" + W + "drawing") is not None:
+            for p in cps:
+                r = next((r for r in runs_of(p) if norm("".join(x.text or "" for x in r.findall(W + "t")))), None)
+                f = d.rpr(p, r) if r is not None else None
+                tx = "".join(x.text or "" for x in r.findall(W + "t")) if r is not None else ""
+                if f and f["sz"] in (9, 7.5) and len(rows_of_tbl := el.findall(W + "tr")) and max(
+                        len(tr.findall(W + "tc")) for tr in rows_of_tbl) >= 8:
+                    f["sz"] = 10.5               # 列太多的表，五号放不下时缩小字号
+                if f and f["vert"] is None and (f["sz"] != 10.5 or CJK.search(tx) and f["east"] != SONG or LAT.search(tx) and not CJK.search(tx)
+                                                and f["latin"] not in (TNR, SONG)):
+                    cell_off.append(f"“{norm(text_of(p))[:10]}”{f['east'] if CJK.search(tx) else f['latin']} {f['sz']} 磅")
+                    break
+            if el.find(".//" + W + "drawing") is not None:
                 continue
             j = i - 1
             while j >= 0 and items[j][0] == "p" and blank(items[j][1]):
                 j -= 1
             pt = norm(items[j][2]) if j >= 0 else ""
-            narrow = narrow_columns(el)
+            narrow = narrow_columns(el) if el.find(".//" + q("m:oMath")) is None else []
             if narrow:
                 narrow_tbl.append(f"{(re.match(r'^(附录[0-9A-Za-z]{1,3})?续?表[0-9]+', pt) or ['有一个表'])[0]}（“{norm(narrow[0])[:10]}”等 {len(narrow)} 格）")
             tb = d.tbl_borders(el)    # 表格样式里的边框也算（学生常自建“三线表”样式）
@@ -865,9 +1108,22 @@ def check(path, pdf=None, orig=None):
                 if on(tb.get(side)):
                     c.bad(where + "表格", f"{side} 有线")
             if len(rows) > 1:
-                hb = rows[0].find(".//" + W + "tcBorders/" + W + "bottom")
-                if hb is None or hb.get(W + "sz") != "2":
+                # 表头可能不止一行（合并单元格、列号行）：前几行里恰好有一行下面是 0.25 磅线，且列号行在线的上面
+                lined = [(k, {b.get(W + "sz") for b in tr.iterfind(W + "tc/" + W + "tcPr/" + W + "tcBorders/" + W + "bottom")
+                              if on(b)}) for k, tr in enumerate(rows[:-1][:6])]
+                lined = [(k, s) for k, s in lined if s]
+                styled = d.first_row_line(el)
+                if not lined and on(styled) and styled.get(W + "sz") == "2":
+                    pass                         # 表头线画在表格样式里
+                elif not lined or lined[0][1] != {"2"}:
                     c.bad(where + "表格", "表头下线不是 0.25 磅")
+                elif len(lined) > 1:
+                    c.bad(where + "表格", f"表头下线以外还有横线（第 {lined[1][0] + 1} 行下面）：规范的三线表只有三条线")
+                elif lined[0][0] + 1 < len(rows) - 1:
+                    nxt = [norm("".join(x.text or "" for x in tc.iter(W + "t")))
+                           for tc in rows[lined[0][0] + 1].findall(W + "tc")][1:]
+                    if any(nxt) and all(re.fullmatch(r"[（(]\d{1,2}[)）]", x) for x in nxt if x):
+                        c.bad(where + "表格", "列号行“(1) (2) …”在表头线下面：它是表头的一部分，0.25 磅线应在它下面")
             if z == "body" and not re.match(r"^续?表\s*\d", pt) and not (j >= 1 and re.match(r"^续?表\d", norm(items[j - 1][2]))):
                 c.bad(where + "表格", f"上方不是表题（上一段：“{pt[:12]}”）")
             continue
@@ -886,6 +1142,12 @@ def check(path, pdf=None, orig=None):
             c.bad(where, f"公式的编号 {n} 和公式挤在一起，没有靠右（规范：公式居中，编号放在右边行末）")
         if z in ("body", "appendix") and code_line(t):
             code_like.append((i, t.strip()))
+        eq_para = z in ("body", "appendix") and (el.find(".//" + q("m:oMath")) is not None or el.find(".//" + W + "object") is not None) \
+            and (not n or re.fullmatch(r"[（(](附录\d+[-－])?\d+([.\-－—–]\d+)?[)）]", n))
+        if eq_para and n:                  # 用制表位排的公式：居中制表位 + 右对齐制表位
+            eq_nums.append((z, n))
+            c.counts["公式"] += 1
+            continue
         if re.search(r"code|代码|source|verbatim|公式|equation", sname):
             continue
         if z in ("zh", "en") and re.match(r"^(学生|指导|导师|专业|学院|姓名|班级|学号|author|tutor|student|adviser|"
@@ -896,61 +1158,106 @@ def check(path, pdf=None, orig=None):
                 and re.match(r"^[A-Za-z]", n):
             z = "en"   # 英文题目在“Abstract”之上，归英文摘要页
         if z == "zh":
-            if n == "摘要":
+            if re.fullmatch(r"摘要[:：]?", n):
                 if t.strip() != "摘　要":
                     c.bad(where, f"应写作“摘　要”（字间一个全角空格），实际 {t!r}")
                 c.check_font(el, where, HEI, None, 16, bold=False)
                 c.check_para(el, where, jc="center", line=240, rule="auto")
             elif re.match(r"^关键[词字][:：]", n):
                 c.counts["中文关键词"] += 1
+                if not n.startswith("关键词："):
+                    c.bad(where, f"应写作“关键词：”（全角冒号），实际“{n[:4]}”")
+                if blanks_before(i) != 1:
+                    c.bad(where, f"上方空了 {blanks_before(i)} 行（规范：中文摘要内容下空一行左起打印中文关键词）")
                 runs = [r for r in runs_of(el) if "".join(x.text or "" for x in r.findall(W + "t")).strip()]
                 if not d.rpr(el, runs[0])["b"]:
                     c.bad(where, "“关键词”标签未加粗")
-                body = t.split("：", 1)[-1]
-                if re.search(r"[,，、]", body) or re.search(r"[；;。.]\s*$", body):
-                    c.bad(where, "关键词应以分号分隔、末尾不加标点")
+                body = re.split(r"[:：]", t, maxsplit=1)[-1]
+                if re.search(r"[,，、;]", body) or re.search(r"[；;。.]\s*$", body) or re.search(r"[一-鿿][ 　]+[一-鿿]", body):
+                    c.bad(where, "关键词应以分号“；”分隔、末尾不加标点")
+                if len(runs) > 1 and any(d.rpr(el, r)["b"] and CJK.search("".join(x.text or "" for x in r.findall(W + "t"))) for r in runs[1:]
+                                         if not re.match(r"^\s*(关|键|词|字|[:：])", "".join(x.text or "" for x in r.findall(W + "t")))):
+                    c.bad(where, "关键词的内容加粗了（规范：“关键词”三字加粗，内容用小四号宋体）")
                 c.check_font(el, where, SONG, None, 12, allow_bold_runs=True)
+                got = len([x for x in re.split(r"[；;，,、]", body) if norm(x)])
+                kw_count["zh"] = got
+                if not 3 <= got <= 5:
+                    c.notes.append(f"中文关键词 {got} 个（规范：一般为 3～5 个）")
             elif c.counts["中文题目"] == 0 and i + 1 < len(items) and any(
                     norm(x[2]) == "摘要" for x in items[i + 1:i + 4]):
                 c.counts["中文题目"] += 1
                 c.check_font(el, where, HEI, None, 16, bold=True)
                 c.check_para(el, where, jc="center", line=400, rule=["exact", "atLeast"])
-            elif not n.startswith("——"):
+                if blanks_before(i) < 1:
+                    c.bad(where, "论文题目上方没有空行（规范：论文标题上下各空一行）")
+            elif n.startswith("——"):
+                c.check_font(el, where, HEI, None, 14, bold=False)
+                c.check_para(el, where, jc="center")
+            else:
                 c.check_font(el, where, SONG, TNR, 12, allow_bold_runs=True)
-                c.check_para(el, where, line=400, rule=["exact", "atLeast"])
+                c.check_para(el, where, line=400, rule=["exact", "atLeast"], first=2)
         elif z == "en":
-            if n.lower() == "abstract":
+            if re.fullmatch(r"abstract[:：]?", n, re.I):
+                if t.strip() != "Abstract":
+                    c.bad(where, f"应写作“Abstract”，实际 {t.strip()!r}")
                 c.check_font(el, where, None, TNR, 16, bold=False)
                 c.check_para(el, where, jc="center")
-            elif re.match(r"^keywords?:", n, re.I):
+            elif re.match(r"^key-?words?[:：]", n, re.I):
                 c.counts["英文关键词"] += 1
+                if blanks_before(i) != 1:
+                    c.bad(where, f"上方空了 {blanks_before(i)} 行（规范：英文摘要内容下空一行左起打印英文关键词）")
+                c.check_font(el, where, None, TNR, 12, allow_bold_runs=True)
                 if not t.startswith("Key Words:"):
                     c.bad(where, f"应以“Key Words:”开头，实际 {t[:12]!r}")
                 runs = [r for r in runs_of(el) if "".join(x.text or "" for x in r.findall(W + "t")).strip()]
                 if not d.rpr(el, runs[0])["b"]:
                     c.bad(where, "“Key Words”未加粗")
+                kw_count["en"] = len([x for x in re.split(r"[;；，,]", re.split(r"[:：]", t, maxsplit=1)[-1]) if norm(x)])
+                if kw_count["en"] != kw_count.get("zh", kw_count["en"]):
+                    c.notes.append(f"中文关键词 {kw_count['zh']} 个、英文关键词 {kw_count['en']} 个（规范：英文摘要和关键词按照中文摘要和关键词完全翻译）")
                 if re.search(r"[;；，]", t) or re.search(r"[,.;]\s*$", t):
                     c.bad(where, "英文关键词应以逗号分隔、末尾不加标点")
             elif i + 1 < len(items) and any(norm(x[2]).lower() == "abstract" for x in items[i + 1:i + 9]):
                 if not re.match(r"^(author|tutor|student|adviser)", n, re.I):
                     c.check_font(el, where, None, TNR, 16, bold=True)
                     c.check_para(el, where, jc="center", line=400, rule=["exact", "atLeast"])
+                    c.counts["英文题目"] += 1
+                    if c.counts["英文题目"] == 1 and blanks_before(i) < 1:
+                        c.bad(where, "英文题目上方没有空行（规范：英文题目上下各空一行）")
             else:
                 c.check_font(el, where, None, TNR, 12, allow_bold_runs=True)
-                c.check_para(el, where, line=400, rule=["exact", "atLeast"])
+                c.check_para(el, where, line=400, rule=["exact", "atLeast"], first=2)
+                if re.search(r"[，。；：、（）“”]", t) and not CJK.search(t):
+                    c.notes.append(f"英文摘要里有中文标点，如“{re.search(r'.{0,8}[，。；：、（）“”]', t).group(0)}”（规范：英文内容摘要的标点符号用英文形式）")
         elif z == "toc":
             if n == "目录":
                 if t.strip() != "目　　录":
                     c.bad(where, f"应写作“目　　录”（两字间两个全角空格），实际 {t!r}")
                 c.check_font(el, where, HEI, None, 16)
                 c.check_para(el, where, jc="center", line=400, rule="exact", before_lines=1, after_lines=1)
-            elif "TOC" in "".join(x.text or "" for x in el.iter(W + "instrText")):
-                c.counts["目录域"] += 1
+            elif re.fullmatch(r"(插?图|表|图表|附?表格)(目录|清单|索引)", n):
+                c.bad(where, "出现了图、表目录（规范：目录不需出现图、表目录）")
+            elif is_toc_entry(el) or re.search(r"\d$", n):
+                n_toc += 1
+                if n_toc == 1 or not any(x.startswith("[toc]") for x in c.issues):
+                    c.check_font(el, where, SONG, None, 12)        # 规范：目录小四号宋体
+                    c.check_para(el, where, line=400, rule="exact")
         elif z == "body":
-            if sname.startswith("heading") or re.match(r"^\d{1,2}(\.\d{1,2}){0,2} \S", t) and len(n) <= 50 \
-                    and d.ppr(el)["outline"] is not None:
-                lv = len(re.match(r"^(\d{1,2}(?:\.\d{1,2}){0,2})", t.strip()).group(1).split(".")) \
-                    if re.match(r"^\d", t.strip()) else None
+            out_lv = d.ppr(el)["outline"]
+            num = re.match(r"^(\d{1,2}(?:([.．\-－—–])\d{1,2})*)([.．、]?)", t.strip())
+            if (sname.startswith("heading") or num and out_lv is not None) and (out_lv or 0) <= 8 and len(n) <= 60:
+                if (out_lv if out_lv is not None else 0) >= 3 or num and len(re.split(r"[.．\-－—–]", num.group(1))) > 3:
+                    c.counts["四级标题"] += 1
+                    if num and num.group(2) and len(re.split(r"[.．\-－—–]", num.group(1))) > 3:
+                        c.bad(where, f"四级标题用了“{num.group(1)}”编号（规范：编号到 1.1.1 为止，四级以后可用 1）、（1）、a、a）、（a）等格式）")
+                    c.check_font(el, where, SONG, TNR, 12, bold=False)     # 规范：四级以后的标题应用常规小四号宋体
+                    c.check_para(el, where, line=400, rule=["exact", "atLeast"])
+                    continue
+                if num and num.group(2) and num.group(2) != ".":
+                    c.bad(where, f"标题编号写成了“{num.group(1)}”（规范：编号统一为 1、1.1、1.1.1）")
+                elif num and num.group(3):
+                    c.bad(where, f"标题编号“{num.group(0)}”后面多了标点（规范：编号统一为 1、1.1、1.1.1）")
+                lv = len(re.split(r"[.．\-－—–]", num.group(1))) if num else out_lv + 1 if d.numbered(el) and out_lv is not None else None
                 c.counts[f"h{lv}"] += 1
                 if lv == 1:
                     c.check_font(el, where, HEI, HEI, 15, bold=False)   # 规范：一级标题“黑体”，编号数字也是黑体
@@ -971,6 +1278,7 @@ def check(path, pdf=None, orig=None):
                     c.bad(where, "图表应全文顺序编号（图1、表1…），不用分章编号")
                 c.check_font(el, where, HEI, TNR, 10.5)
                 c.check_para(el, where, jc="center")
+                cap_nums["图"].append(t.strip())
                 j = i - 1
                 while j >= 0 and items[j][0] == "p" and (blank(items[j][1]) or re.match(
                         r"^([(（][a-z]|注[:：]|资料来源|数据来源|说明)", norm(items[j][2]))):
@@ -985,8 +1293,20 @@ def check(path, pdf=None, orig=None):
                     c.bad(where, "图表应全文顺序编号（图1、表1…），不用分章编号")
                 c.check_font(el, where, HEI, TNR, 10.5)
                 c.check_para(el, where, jc="center")
+                if not t.strip().startswith("续"):
+                    cap_nums["表"].append(t.strip())
+                if re.search(r"[（(](单位[:：].*|%|％|‰|[万亿千百]?元|[万亿千]?人|[万千]?[吨个件户次]|天|年|小时|分钟|秒|m?s)[)）]$", n):
+                    c.notes.append(f"“{n[:12]}…”把单位写进了表题：规范要求所有栏目单位相同时，单位标注在表的右上方")
             elif has_pic(el) and len(n) <= 6:
                 c.counts["图片"] += 1
+                high = max((int(e.get("cy", 0)) for e in el.iter(q("wp:extent"))), default=0) / 360000
+                if high > 24.62 + 0.05:     # 版心高 = 29.7 − 2.54 × 2
+                    c.bad(where, f"图片高 {high:.1f}cm，超出版心高 24.6cm（会伸进下边距、压住页码）")
+                if d.ppr(el)["jc"] != "center" or abs(int(d.ppr(el)["ind"].get("firstLine", 0) or 0)) > 60 \
+                        or int(d.ppr(el)["ind"].get("firstLineChars", 0) or 0):
+                    pic_off.append(where)
+                if any(etree.QName(e).localname == "anchor" for e in el.iter() if isinstance(e.tag, str)):
+                    pic_float.append(where)
                 pp = d.ppr(el)["spacing"]
                 if pp.get("lineRule") == "exact":
                     c.bad(where, "图片段落是固定行距，图片会被裁切")
@@ -1002,9 +1322,16 @@ def check(path, pdf=None, orig=None):
                 check_unit_word(c, items, i, n, where)
             elif re.match(r"^(附注[:：]|注[:：\d]|资料来源|数据来源|说明[:：]|单位[:：])", n) or re.match(r"^[(（][a-z][)）]", n):
                 if not re.match(r"^[(（][a-z][)）]", n):   # 子图题规范未规定字体，跟随图题即可
-                    c.check_font(el, where, SONG, None, None)
+                    check_note(el, where)
                 check_note_word(c, items, i, n, where)
                 check_unit_word(c, items, i, n, where)
+            elif (j := prev_solid(i)) is not None and items[j][0] == "tbl" and not formula_layout(items[j][1]) and not eq_layout(items[j][1]) \
+                    and (f0 := next((d.rpr(el, r) for r in runs_of(el) if norm("".join(x.text or "" for x in r.findall(W + "t")))), None)) \
+                    and f0["sz"] == 9:
+                c.bad(where, "像是表注，开头没有“说明：”或“资料来源：”（规范：若对整个表的说明，说明文字前用“说明”字样）")
+            elif i + 1 < len(items) and len(n) <= 20 and not n.endswith("。") and next((x[0] for x in items[i + 1:] if x[0] == "tbl" or not blank(x[1])),
+                                                                                      None) == "tbl" and d.ppr(el)["jc"] == "right":
+                c.counts["表单位"] += 1          # 表题缺失时，表格上方只剩单位行：表格那一条会报没有表题
             else:
                 c.counts["正文段"] += 1
                 c.check_font(el, where, SONG, TNR, 12, allow_bold_runs=True)
@@ -1014,14 +1341,19 @@ def check(path, pdf=None, orig=None):
                              first=None if el.find(W + "pPr/" + W + "numPr") is not None else 2)
         elif z == "refs":
             if n == "参考文献":
+                if t.strip() != n:
+                    c.bad(where, f"“参考文献”四个字之间不加空格，实际 {t.strip()!r}")
                 c.check_font(el, where, HEI, None, 16)
                 c.check_para(el, where, jc="center", line=400, rule=["exact", "atLeast"])
             else:
                 m = re.match(r"^\[(\d+)\]", t)
-                if not m and not re.search(r"\[(M|C|G|N|J|D|R|S|P|A|Z|DB|CP|EB)(/OL)?\]", t):
+                auto = not m and d.numbered(el)          # 序号是 Word 自动编号
+                if not m and not auto and not re.search(r"\[(M|C|G|N|J|D|R|S|P|A|Z|DB|CP|EB)(/OL)?\]", t):
                     continue   # 夹在文献列表里的说明文字
                 ref_n += 1
-                if not m or int(m.group(1)) != ref_n:
+                if auto:
+                    pass
+                elif not m or int(m.group(1)) != ref_n:
                     c.bad(where, f"参考文献序号应为 [{ref_n}]，实际 {t[:6]!r}")
                 c.check_font(el, where, SONG, TNR, 10.5)
                 c.check_para(el, where, line=400, rule="exact")
@@ -1038,8 +1370,10 @@ def check(path, pdf=None, orig=None):
             j = i - 1
             while j >= 0 and items[j][0] == "p" and blank(items[j][1]):
                 j -= 1
-            if re.match(r"^附录[0-9A-Za-z一二三四五六七八九十]{0,3}$", n):
+            if APPX.match(n):
                 c.counts["附录"] += 1
+                if not re.fullmatch(r"附录\d*", n):
+                    c.bad(where, f"附录编号写成了“{n}”（规范：依次编号为附录1，附录2……）")
                 c.check_font(el, where, HEI, None, 16)
                 c.check_para(el, where, jc=["left", "both"], line=400, rule=["exact", "atLeast"])
                 k = i + 1
@@ -1051,13 +1385,21 @@ def check(path, pdf=None, orig=None):
                     c.bad(where, "下一行没有附录标题（规范：“附录”二字下一行为附录标题，三号黑体）")
             elif j >= 0 and items[j][0] == "p" and re.match(r"^附录[0-9A-Za-z一二三四五六七八九十]{0,3}$", norm(items[j][2])) \
                     and len(n) <= 40 and not n.endswith(("。", "：", ":")):
-                c.counts["附录标题"] += 1      # 规范：附录标题用三号黑体
+                c.counts["附录标题"] += 1      # 规范：附录标题用三号黑体，上下各空一行
                 c.check_font(el, where, HEI, None, 16)
+                k = i + 1
+                while k < len(items) and items[k][0] == "p" and blank(items[k][1]):
+                    k += 1
+                if blanks_before(i) != 1 or k < len(items) and zones[k] == z and not (k - i == 2 or k - i == 1 and (
+                        spaced(i, "after") or items[k][0] == "p" and spaced(k, "before"))):
+                    c.bad(where, f"附录标题上方 {blanks_before(i)} 行、下方 {k - i - 1} 行空行（规范：上下各空一行）")
             elif re.match(r"^附录\w{1,3}[\s\-－]*续?[图表]\s*\d+", t.strip()) and (
                     "caption" in sname or "题注" in sname or len(n) <= 60 and not n.endswith("。")):
                 c.counts["附录图题" if re.match(r"^附录\w{1,3}[\s\-－]*续?图", t.strip()) else "附录表题"] += 1
                 if re.fullmatch(r"附录[0-9A-Za-z一二三四五六七八九十]{1,3}[\s\-－]*[图表]\s*\d+", t.strip()):
                     c.bad(where, "图表题只有编号，没有题目")
+                if not re.match(r"^附录\d", t.strip()):
+                    c.bad(where, "附录的图表编号前要加“附录1”字样（规范：依次编号为附录1，附录2），如“附录1表1”")
                 c.check_font(el, where, HEI, TNR, 10.5)   # 附录图表题同正文：五号黑体居中
                 c.check_para(el, where, jc="center")
             elif is_unit_line(items, i, n):
@@ -1066,18 +1408,104 @@ def check(path, pdf=None, orig=None):
                 c.check_para(el, where, jc="right")
                 check_unit_word(c, items, i, n, where)
             elif re.match(r"^(附注[:：]|注[:：\d]|资料来源|数据来源|说明[:：])", n):
-                c.check_font(el, where, SONG, None, None)
+                check_note(el, where)
                 check_note_word(c, items, i, n, where)
-        elif z == "decl" and "独创性" in n:
+            elif CAPTION.match(t.strip()) and len(n) <= 60 and not n.endswith(("。", "；")) and (
+                    "caption" in sname or "题注" in sname or beside(items, i)):
+                c.bad(where, "附录里的图表编号前没有“附录1”字样（规范：附录中的图表公式另行编排序号，与正文分开，"
+                             "编号前加“附录1”字样），应写成“附录1表1”这样")
+            elif d.ppr(el)["outline"] is None and not has_pic(el) and not sname.startswith("heading") and not code_line(t) \
+                    and not re.match(r"^[(（][a-z][)）]", n):
+                bold_line = all(d.rpr(el, r)["b"] for r in runs_of(el) if norm("".join(x.text or "" for x in r.findall(W + "t"))))
+                if not (bold_line and len(n) <= 40):           # 整行加粗的短行是附录里的小标题，规范没有规定
+                    c.check_font(el, where, SONG, TNR, 12, allow_bold_runs=True)
+                    tall = el.find(".//" + q("m:oMath")) is not None
+                    c.check_para(el, where, line=400, rule=["exact", "atLeast"] if tall else "exact")
+        elif z == "decl" and ("独创性" in n or n == "西安财经大学"):
             c.check_font(el, where, SONG, None, 22, bold=True)
             c.check_para(el, where, jc="center")
+            if i == first_text["decl"] and blanks_before(i) != 3:
+                c.bad(where, f"声明标题上方空了 {blanks_before(i)} 行（规范：题前空三行）")
+            if "独创性" in n:
+                k = next((k for k in range(i + 1, len(items)) if items[k][0] != "p" or not blank(items[k][1])), None)
+                if k is not None and k - i - 1 != 2:
+                    c.bad(where, f"声明标题下方空了 {k - i - 1} 行（规范：题后空二行打印内容）")
+        elif z == "decl":
+            signs = re.search(r"签名|专业[:：]|学号[:：]|年.{0,6}月.{0,6}日|日期", n) and len(n) <= 40
+            c.check_font(el, where, SONG, None, 12, allow_bold_runs=True)
+            if not signs:
+                c.check_para(el, where, line=400, rule="exact")
+    if "decl" in zones:
+        dt = "".join(norm(t) for (kind, el, t), z in zip(items, zones) if z == "decl")
+        lack = [x for x, rx in (("签名", r"签名"), ("日期", r"日期|年.{0,4}月.{0,4}日")) if not re.search(rx, dt)]
+        if lack:
+            c.bad("声明页", f"没有{'、'.join(lack)}一栏（规范：声明后要有作者签名和日期，样式见学校模板）")
+    for z, key, rx in (("zh", "中文关键词", r"^[【\[［]?(关键[词字]|主题词)"), ("en", "英文关键词", r"^[【\[［]?key-?words?")):
+        if z in zones and not c.counts[key] and not any(re.match(rx, norm(t), re.I) for (kind, el, t), x in zip(items, zones) if x == z):
+            c.bad("结构", f"没有{key}（规范：摘要后要有关键词）")
+    if "toc" in zones:
+        instr_all = "".join([x.text or "" for x in d.body.iter(W + "instrText")] + [x.get(W + "instr") or "" for x in d.body.iter(W + "fldSimple")])
+        if re.search(r"\bTOC\b", instr_all):
+            c.counts["目录域"] += 1
+        elif n_toc:
+            c.bad("目录", "目录是手打的，不是 Word 自动生成的（规范：采用 Word 软件的目录自动生成功能生成目录）")
+    # 编号：图、表、公式按出现先后连续
+    runs_no = {k: [re.match(r"^[图表]\s*(\d+)(?![\d.．\-－])", x) for x in v] for k, v in cap_nums.items()}
+    runs_no["公式"] = [re.search(r"[（(](\d+)[)）]$", x) for z, x in eq_nums if z == "body"]
+    for k, ms in runs_no.items():
+        got = [int(m.group(1)) for m in ms if m]
+        if got and len(got) == len(ms) and got != list(range(1, len(got) + 1)):
+            at = next(a for a, x in enumerate(got) if x != a + 1)
+            c.bad(f"{k}编号", f"不是按出现先后连续编号：第 {at + 1} 个是 {got[at]}（依次为 {'、'.join(map(str, got[:12]))}{'…' if len(got) > 12 else ''}）")
+    if pic_off:
+        c.notes.append(f"有 {len(pic_off)} 张图片没有居中（或带了首行缩进，偏离正中），和居中的图题对不齐")
+    if pic_float:
+        c.notes.append(f"有 {len(pic_float)} 张图片是浮动的（四周环绕等）：容易和图题、正文错位，改成“嵌入型”")
+    if cell_off:
+        c.notes.append(f"有 {len(cell_off)} 个表格的文字不是五号宋体（西文 Times New Roman），如{cell_off[0]}")
+    pad = [t for i, (kind, el, t) in enumerate(items) if kind == "p" and zones[i] in ("decl", "zh", "en", "body", "appendix", "ack")
+           and re.match(r"^[ \t\u3000]{2,}\S", t) and len(norm(t)) > 15 and not is_code(d, el)
+           and (int(d.ppr(el)["ind"].get("firstLineChars", 0) or 0) >= 100 or int(d.ppr(el)["ind"].get("firstLine", 0) or 0) >= 240)]
+    if pad:
+        c.bad("段首缩进", f"有 {len(pad)} 段既设了首行缩进、段首又手打了空格，缩进叠加成三四个字，如“{pad[0].strip()[:14]}”：删掉空格")
+    for z, name, key in (("zh", "中文", "摘要"), ("en", "英文", "abstract")):
+        k = next((i for i, (kind, el, t) in enumerate(items) if kind == "p" and norm(t).lower() == key), None)
+        if k is None:
+            continue
+        j = k - 1
+        while j >= 0 and items[j][0] == "p" and blank(items[j][1]) and items[j][1].find(".//" + W + "sectPr") is None \
+                and items[j][1].find(".//" + W + "br") is None:
+            j -= 1
+        t = norm(items[j][2]) if j >= 0 and items[j][0] == "p" else ""
+        own = t and items[j][1].find(W + "pPr/" + W + "sectPr") is None and d.ppr(items[j][1])["jc"] == "center"
+        if not own or re.match(r"^(关键[词字]|key)", t, re.I):
+            c.bad(f"{name}摘要页", f"“{items[k][2].strip()}”上方没有论文题目（规范：论文题目下居中打印“摘要”，题目三号黑体加粗居中）"
+                  if z == "zh" else f"“{items[k][2].strip()}”上方没有英文题目（规范：英文摘要页要有英文题目）")
+    listy = [norm(t)[:12] for (kind, el, t), z in zip(items, zones) if z == "body" and kind == "p" and re.match(
+        r"^\s*(?:[①-⑳]|[\[［]\d+[\]］])", t) and d.ppr(el)["outline"] is None and not is_code(d, el)]
+    if listy:
+        c.notes.append(f"正文里有 {len(listy)} 段用 [1] 或 ① 作内容的序号，如“{listy[0]}”（规范：不宜用[1][2]和①②等作为正文中内容的序号，以免与注释号混淆）")
+    entries = [(norm(t), t) for (kind, el, t), z in zip(items, zones) if z == "refs" and kind == "p" and norm(t) not in ("", "参考文献")]
+    cn_punct = [x for x, t in entries if not CJK.search(x) and re.search(r"[，。；：（）［］]", x)]
+    if cn_punct:
+        c.notes.append(f"有 {len(cn_punct)} 条外文参考文献用了中文标点，如“{cn_punct[0][:24]}…”（规范：英文文献用英文半角标点）")
+    undated = [x for x, t in entries if re.search(r"https?://|/OL\]", x) and not re.search(r"[\[［]\d{4}[-－/.年]\d{1,2}[^\]］]*[\]］]", x)]
+    if undated:
+        c.notes.append(f"有 {len(undated)} 条联机文献没有引用日期，如“{undated[0][:24]}…”（规范：引用日期是联机文献必备项，写成 [2026-04-15]）")
+    ack_n = sum(len(norm(t)) for (kind, el, t), z in zip(items, zones) if z == "ack" and norm(t) != "致谢")
+    if ack_n > 500:
+        c.notes.append(f"致谢约 {ack_n} 字（规范：一般不应超过 500 字）")
     if code_bad:
         c.bad("程序代码", f"有 {len(code_bad)} 行格式不对，从“{code_bad[0][0][:24]}”开始：{code_bad[0][1]}"
                       "（规范：正文、附录内容用小四号宋体，行距固定值 20 磅）")
     if tbl_line:
         c.bad("表格行距", f"有 {len(tbl_line)} 个表格的行距不是固定值 20 磅，如“{tbl_line[0][1]}”{tbl_line[0][2]}"
                       "（规范“页面设置”：行距为固定值20磅）")
-    fonts, ital, sizes = formula_faults(d)
+    fonts, ital, sizes, black = formula_faults(d)
+    if black:
+        c.bad("公式", f"有 {len(black)} 个公式整个加粗了，如“{black[0][:20]}”（规范：不得任意加大加黑公式中的符号和数字）")
+    if eq_loose:
+        c.bad("公式行距", f"有 {len(eq_loose)} 个公式的行距加大了，如编号“{eq_loose[0]}”（规范：不得随意加大行间距）")
     if fonts:
         c.bad("公式字体", f"有 {len(fonts)} 个公式的字母、数字不是 Times New Roman，如“{fonts[0][:20]}”"
                       "（规范：公式中的字体字号要与正文中的一致）")
@@ -1096,8 +1524,7 @@ def check(path, pdf=None, orig=None):
             continue
         if kind == "tbl":
             cap = el.find(W + "tblPr/" + W + "tblCaption")
-            if cap is not None and cap.get(W + "val") == "XufeEquation" or (
-                    el.find(".//" + q("m:oMath")) is not None and len(el.findall(W + "tr")) <= 3):
+            if cap is not None and cap.get(W + "val") == "XufeEquation" or formula_layout(el):
                 continue
             paras = [p for p in el.iter(W + "p") if not is_code(d, p)]
         else:
@@ -1108,9 +1535,13 @@ def check(path, pdf=None, orig=None):
             cited |= cited_numbers(pt)
             sup_text = "".join(ch if vert else " " for ch, _, vert, _ in flags)
             cited_sup |= cited_numbers(sup_text)
-            for m in CITE_NUMS.finditer(sup_text):
-                first_order += [k for k in sorted(cited_numbers(m.group(0))) if k not in first_order]
             fs = "".join(ch for ch, _, _, _ in flags)
+            for m in CITE_NUMS.finditer(fs):
+                sup = all(flags[k][2] for k in range(m.start(), m.end()))
+                like = CJK.search(fs[:m.start()][-1:]) and not INTERVAL_NEAR.search(fs[max(0, m.start() - 8):m.start()]) \
+                    and len(cited_numbers(m.group(0))) == 1
+                if sup or like and 1 <= min(cited_numbers(m.group(0))) and max(cited_numbers(m.group(0))) <= ref_n:
+                    first_order += [k for k in sorted(cited_numbers(m.group(0))) if k not in first_order]
             for m in CITE_NUMS.finditer(fs):     # 像引用却不是上角标的 [n]（数值区间除外）
                 if not any(flags[k][2] for k in range(m.start(), m.end())) \
                         and not INTERVAL_NEAR.search(fs[max(0, m.start() - 8):m.start()]):
@@ -1120,7 +1551,7 @@ def check(path, pdf=None, orig=None):
             cm = CAPTION.match(pt.strip()) if kind == "p" or fig_tbl else None
             if cm and ("caption" in sname or "题注" in sname or len(norm(pt)) <= 60 and not norm(pt).endswith("。")):
                 if not cm.group(2):         # 续表沿用原表的编号
-                    captions.append((i, (cm.group(1) or "", cm.group(3), int(cm.group(4)))))
+                    captions.append((i, (cm.group(1) or "", cm.group(3), label_no(cm.group(4)))))
                 continue                    # 图表题自己不算引用
             mentions.append((i, figure_table_mentions(pt)))
             if kind == "tbl" or (d.ppr(p)["outline"] is None and not sname.startswith("heading")):
@@ -1191,6 +1622,9 @@ def check(path, pdf=None, orig=None):
                 j = i + 1
                 while j < len(items) and items[j][0] == "p" and blank(items[j][1]):
                     af, j = af + 1, j + 1
+                b4 = b4 or blanks_before(i)                       # 段前、段后间距够一行的也算空一行
+                if not af and (spaced(i, "after") or j < len(items) and items[j][0] == "p" and spaced(j, "before")):
+                    af = 1
                 yield norm(t), b4, af
     for name, b4, af in blanks_around(lambda n, z: n in ("摘要", "参考文献", "致谢") or n.lower() == "abstract"):
         if b4 < 1 or af != 1:
@@ -1200,6 +1634,8 @@ def check(path, pdf=None, orig=None):
         """第 a 项和第 b 项之间有没有空行，或者高度相当的段落间距（不少于 12 磅）。"""
         if any(items[k][0] == "p" and blank(items[k][1]) for k in range(a + 1, b)):
             return True
+        if items[a][0] == "p" and ends_page(items[a][1]) or items[b][0] == "p" and starts_page(items[b][1]):
+            return True                   # 在新一页开头，上方不用空行
         pts = 0
         for k, side in ((a, "after"), (b, "before")):
             if items[k][0] == "p":
@@ -1243,6 +1679,13 @@ def check(path, pdf=None, orig=None):
                     and d.rpr(items[k][1], next(iter(runs_of(items[k][1])), None))["sz"] != 9 \
                     and not is_cap(k, "续?表") and not re.match(r"^(资料来源|数据来源|说明|注|附注)[:：]", norm(items[k][2])):
                 tight.append(f"{norm(items[j][2])[:12]}下方")
+            elif is_cap(j, "表") and k is not None and items[k][0] == "p" and NOTE.match(norm(items[k][2])):
+                e = k                       # 越过表注，看它下面
+                while (x := solid(e, 1)) is not None and items[x][0] == "p" and NOTE.match(norm(items[x][2])):
+                    e = x
+                x = solid(e, 1)
+                if x is not None and not gap(e, x):
+                    tight.append(f"{norm(items[j][2])[:12]}的表注下方")
     if tight:
         c.bad("图表空行", f"有 {len(tight)} 处没有空一行：{'、'.join(tight[:8])}{'…' if len(tight) > 8 else ''}"
                       "（规范：图与上文、图名与下文、表格与上下文之间各空一行）")
@@ -1300,6 +1743,14 @@ def check(path, pdf=None, orig=None):
     if gaps:
         c.notes.append(f"正文里有 {len(gaps)} 处两段之间空了一行（规范的正文段落之间不空行），如“{gaps[0]}”之后。"
                        "是多按的回车就删掉（fix_thesis.py 修正时会自动删）")
+    many = 0
+    for i, (kind, el, t) in enumerate(items):
+        if kind == "p" and zones[i] in ("body", "appendix") and blank(el) and not ends_page(el) and i + 1 < len(items) and items[i + 1][0] == "p" \
+                and blank(items[i + 1][1]) and not ends_page(items[i + 1][1]) and zones[i + 1] == zones[i] and not starts_page(items[i + 1][1]) \
+                and not (i and items[i - 1][0] == "p" and (blank(items[i - 1][1]) or is_code(d, items[i - 1][1]))):
+            many += 1
+    if many:
+        c.notes.append(f"正文、附录里有 {many} 处连着空了两行以上（规范只要求图表、标题等上下空一行）")
     # 目录：条目要和正文标题一致（改了标题、没更新目录是最常见的错），并且有参考文献和附录
     toc = toc_entries(d, items, zones)
     if toc:
@@ -1318,6 +1769,8 @@ def check(path, pdf=None, orig=None):
             if z in zones and not any(h.startswith(name) for h, _ in toc):
                 c.bad("目录", f"没有列出{name}（规范：目录应包括一、二、三级标题、参考文献及附录的页码）")
     # 脚注
+    if any(True for _ in d.body.iter(W + "endnoteReference")):
+        c.bad("注释", "用了尾注（规范：注释采用脚注形式，在本页留出适当行数）")
     marks = [r for r in d.body.iter(W + "r") if r.find(W + "footnoteReference") is not None]
     plain = 0
     for r in marks:
@@ -1329,6 +1782,8 @@ def check(path, pdf=None, orig=None):
         c.bad("脚注", f"正文里有 {plain} 个脚注号不是上角标（规范：正文中的加注采用右上角标注，形式为“①”）")
     try:
         fn = etree.fromstring(d.z.read("word/footnotes.xml"))
+        if marks and not any(f.get(W + "type") == "separator" and f.find(".//" + W + "separator") is not None for f in fn.findall(W + "footnote")):
+            c.bad("脚注", "没有脚注分隔线（规范：在本页留出适当行数，用横线与正文分开）")
         for f in fn.findall(W + "footnote"):
             if f.get(W + "type"):
                 continue
@@ -1343,6 +1798,9 @@ def check(path, pdf=None, orig=None):
                 c.counts["脚注"] += 1
         each = [s for s in sects if (x := s.find(W + "footnotePr/" + W + "numRestart")) is not None
                 and x.get(W + "val") in ("eachPage", "eachSect")]
+        if c.counts["脚注"] > 10 and not each:
+            c.bad("脚注", f"有 {c.counts['脚注']} 条脚注、全文接着排：Word 的带圈数字只到⑩，后面的注号会变成普通数字 11、12……"
+                        "（规范：注号按①②③④排序，形式为“①”）。改成每页重新编号（Word：引用 → 脚注 → 编号选“每页重新编号”）")
         if each and 2 <= c.counts["脚注"] <= 10:
             c.notes.append(f"{c.counts['脚注']} 条脚注的注号每页（节）重新从①开始，不同页上会出现同样的注号。"
                            "规范写的是“注号按①②③④排序”，全文接着排更稳妥（Word：引用 → 脚注 → 编号选“连续”）")
@@ -1361,6 +1819,23 @@ def check(path, pdf=None, orig=None):
 
     # —— PDF ——
     pdoc = pdf_pages(pdf) if pdf else None
+    if not pdoc:                 # 没有 PDF 时，按文档结构看各部分前面有没有换页
+        names = {"decl": "声明", "zh": "中文摘要", "en": "英文摘要", "toc": "目录", "body": "正文", "refs": "参考文献", "appendix": "附录", "ack": "致谢"}
+        for z, i in first_text.items():
+            if z == "front" or i == 0 or not any(kind == "tbl" or not blank(el) for kind, el, t in items[:i]):
+                continue
+            el, j, ok = items[i][1], i - 1, starts_page(items[i][1]) or any(b.get(W + "type") == "page" for r in runs_of(items[i][1]) for b in r.iter(W + "br"))
+            while not ok and j >= 0:
+                if items[j][0] != "p" or ends_page(items[j][1]):
+                    ok = items[j][0] == "p"
+                    break
+                ok = starts_page(items[j][1]) and blank(items[j][1])
+                if not blank(items[j][1]):
+                    break
+                j -= 1
+            if not ok:
+                c.bad(f"分页[{z}]", f"{names[z]}没有另起一页（规范：{names[z]}另起一页）" if z not in ("toc", "body")
+                      else f"{names[z]}没有另起一页（规范：{names[z]}从奇数页起排）")
     if pdf and pdoc is None:
         c.bad("PDF", "PyMuPDF、pypdfium2 都没装（pip install pypdfium2），跳过了分页和域错误检查")
     if pdoc:
@@ -1373,9 +1848,10 @@ def check(path, pdf=None, orig=None):
         if any("目录尚未生成" in tx for tx in pages):
             c.bad("目录", "PDF 里的目录还是占位文字：这份 PDF 没有更新目录，不能当作成品预览")
         # 每个部分另起一页：它的第一段应是所在页的第一行文字
-        starts = {}
+        starts, auto_no = {}, {}
         for i, (kind, el, t) in enumerate(items):
             if kind == "p" and not blank(el) and zones[i] not in starts:
+                auto_no[zones[i]] = zones[i] == "body" and d.numbered(el)
                 starts[zones[i]] = norm(t)[:8]   # 声明页从“西安财经大学”那行算起（分区时已归入声明）
         prev_page = 1 if "front" in starts else 0   # 封面至少占第 1 页，后面的部分只能从第 2 页往后找
         for z, head in starts.items():
@@ -1387,8 +1863,13 @@ def check(path, pdf=None, orig=None):
                 bl = sorted((b for b in bl if ph * 0.06 < b[1] < ph * 0.9),
                             key=lambda b: (round(b[1]), b[0]))
                 lines = [norm(x) for b in bl for x in b[4].splitlines() if norm(x)]
-                # 页首几行里出现该部分的第一段（题目可能在“摘要”“Abstract”上方），且不是目录条目（末尾带页码）
-                if any(x.startswith(head[:4]) and (x == head or not re.search(r"\d+$", x)) for x in lines[:6]):
+                if auto_no.get(z) and lines:          # 编号是 Word 自动生成的：文字里没有，PDF 里有
+                    lines = [x for x in [re.sub(r"^(第.{1,3}[章节]|[\d.．]+)", "", x) for x in lines[:3]] if x]
+                # 页首就是该部分的第一段，且不是目录条目（末尾带页码）；“1”和“绪论”可能拆成两段，拼起来比。
+                # 摘要页的题目没居中时没有归进摘要页，放宽到前几行
+                tops = range(min(6, len(lines))) if head in ("摘要", "abstract") else range(min(1, len(lines)))
+                if any("".join(lines[a:a + 3]).startswith(head[:4]) and (lines[a] == head or not re.search(r"\d+$", lines[a])
+                                                                        or len(lines[a]) <= 2) for a in tops):
                     found = k
                     break
             if found is None:
@@ -1399,12 +1880,78 @@ def check(path, pdf=None, orig=None):
                 if z in ("toc", "body") and (found + 1) % 2 == 0:
                     c.bad(f"奇数页[{z}]", f"{'目录' if z == 'toc' else '正文'}从第 {found + 1} 页（偶数页）开始，"
                           "规范要求奇数页起排：运行 word_tools.py refresh --pad-odd")
+        chaps = [norm(t) for (kind, el, t), z in zip(items, zones) if z == "body" and kind == "p" and norm(t) and d.ppr(el)["outline"] == 0]
+        inner = []
+        for h in chaps:
+            for k in range((c.counts.get("起始页_body") or 1) - 1, len(pages)):
+                ph, bl = pdoc[k]
+                rows = [norm(b[4]) for b in sorted((b for b in bl if ph * 0.06 < b[1] < ph * 0.9), key=lambda b: (round(b[1]), b[0])) if norm(b[4])]
+                at = next((a for a in range(len(rows)) if "".join(rows[a:a + 2]).startswith(h) and len("".join(rows[a:a + 1])) <= len(h) + 2), None)
+                if at is not None:
+                    inner += [h] if at else []
+                    break
+        if inner:
+            c.notes.append(f"一级标题“{inner[0][:14]}”等 {len(inner)} 章没有另起一页（规范没有写，通行做法是每章另起一页）")
         # 规范：摘要与关键词应在同一页
         for z, name, lab in (("zh", "中文摘要", r"[【\[]?关键词[】\]]?[:：]"), ("en", "英文摘要", r"key-?words?[:：]")):
             k = c.counts.get(f"起始页_{z}")     # 只认行首的“关键词：”，摘要正文里提到“关键词”的不算
             has = [any(re.match(lab, norm(x), re.I) for x in pg.splitlines()) for pg in pages]
             if k and not has[k - 1] and any(has[k:k + 2]):
                 c.bad(name, f"和关键词不在同一页（规范：摘要与关键词应在同一页）：把{name}压缩到一页以内")
+        # 图题、表题要和图表在同一页；跨页的长表，下一页要有“续表N”
+        first_body = c.counts.get("起始页_body") or 1
+        rows_of = [None] * len(pdoc)        # 每页版心里的各行：[(顶, 底, 文字)]，同一行的几格并在一起
+
+        def page_rows(k):
+            if rows_of[k] is None:
+                ph, bl = pdoc[k]
+                out = []
+                for b in sorted((b for b in bl if ph * 0.06 < b[1] < ph * 0.92), key=lambda b: (round(b[1]), b[0])):
+                    tx = norm(b[4])
+                    if not tx:
+                        continue
+                    if out and abs(out[-1][0] - b[1]) < 4:
+                        out[-1] = (out[-1][0], max(out[-1][1], b[3]), out[-1][2] + tx)
+                    else:
+                        out.append((b[1], b[3], tx))
+                rows_of[k] = out
+            return rows_of[k]
+        apart, uncont = [], []
+        for i, (kind, el, t) in enumerate(items):
+            if zones[i] not in ("body", "appendix"):
+                continue
+            if kind == "tbl":
+                tr = el.findall(W + "tr")
+                head = norm("".join(x.text or "" for x in tr[0].iter(W + "t"))) if len(tr) > 2 else ""
+                if len(head) < 6 or el.find(".//" + q("m:oMath")) is not None or fig_table(el) or formula_layout(el):
+                    continue
+                for k in range(first_body, len(pdoc)):
+                    r = page_rows(k)
+                    if r and r[0][2].startswith(head[:12]) and any(head[:12] in x[2] for x in page_rows(k - 1)):
+                        uncont.append(f"第 {k + 1} 页“{head[:10]}…”")
+                continue
+            m = CAPTION.match(t.strip())
+            n = norm(t)
+            if not m or len(n) > 60 or n.endswith("。") or not beside(items, i):
+                continue
+            for k in range(first_body - 1, len(pdoc)):
+                r = page_rows(k)
+                at = next((j for j, x in enumerate(r) if x[2].startswith(n[:24])), None)
+                if at is None:
+                    continue
+                below = [x for x in r[at + 1:] if not re.match(r"^[①-⑳]", x[2])]
+                below = below[1:] if below and len(below[0][2]) <= 6 and not re.search(r"\d", below[0][2]) else below
+                if m.group(3) == "表" and not below and r[at][0] > pdoc[k][0] * 0.5:
+                    apart.append(f"“{n[:12]}”在第 {k + 1} 页页尾，表格在下一页")
+                if m.group(3) == "图" and r[at][0] < pdoc[k][0] * 0.11:
+                    apart.append(f"“{n[:12]}”在第 {k + 1} 页页首，图在上一页")
+                break
+        if apart:
+            c.bad("图表题", f"有 {len(apart)} 个和图表不在同一页：{'；'.join(apart[:4])}（规范：表题在表上方、图题在图下方）")
+        uncont = list(dict.fromkeys(uncont))
+        if uncont:
+            c.bad("续表", f"有 {len(uncont)} 处表格跨页，下一页没有“续表N”：{'、'.join(uncont[:4])}。"
+                        "运行 word_tools.py refresh 会自动拆开并加上")
         # 页脚页码（含页底脚注文字），供人工核对“摘要 I II / 目录 1 2 / 正文 1 2 …”
         labels = []
         for ph, bl in pdoc:
@@ -1430,13 +1977,26 @@ def check(path, pdf=None, orig=None):
         # 编号会被统一（图2-1→图1、（2-1）→（1））、副标题标签换成破折号：比对时都抹掉
         # 文字公式会换成 Word 公式（减号变成 −、文字在 m:t 里、上下标的 ^ _ { } 和括号变成公式结构）
         # 声明签名区统一成模板写法时，“作者签名：”“日期：”这类标签会换掉（填的内容照搬）：比对时抹掉标签
+        # 图表、公式、附录的编号会改（图2-1→图1、（2-1）→（1）、附录A→附录1、表B-1→附录2表1）：趁编号和题名之间
+        # 还有空白时抹掉，免得把题名开头的年份（“图3-1 2014—2020年……”）也当成编号
+        no = r"(?:[A-Z][.\-－—–]?)?\d+(?:[.\-－—–]\d+)?"
+        numbers = re.compile(rf"附\s*录\s*(?:\d{{1,2}}|[A-Z](?![A-Za-z])|[一二三四五六七八九十]+(?![般些样个种]))?\s*[-－]?\s*(?=续?[图表]\s*{no})|"
+                             rf"(?<=[图表])\s*{no}(?:\s*(?:[、,，和与及至到~～]|以及)\s*{no}(?![\d年月%％个]))*|"
+                             rf"(?<=附录)\s*(?:\d{{1,2}}|[A-Z](?![A-Za-z])|[一二三四五六七八九十](?![般些样个种]))|"
+                             rf"[（(]\s*(?:附录\d+[-－])?{no}\s*[)）]|(?<=式)\s*{no}")
+        en_label = lambda m: "图" if m.group(1).lower().startswith("f") else "表"       # “Figure 1”改成了“图1”
+        clean = lambda s: norm(numbers.sub("", re.sub(r"(?<![A-Za-z])(Figure|Fig\.?|Table|Tab\.?)\s*(?=\d)", en_label, re.sub(
+            r"[\[［]\d+(?:\s*[,，\-–~]\s*\d+)*[\]］]", "", s), flags=re.I)))     # 文献可能按引用先后重排，序号不比
         unify = lambda s: re.sub(r"[\^_{}()（）\[\]|]", "", re.sub(
-            r"(?<=[图表])\d+([.\-－—–]\d+)?|[（(]\d+([.\-－—–]\d+)?[)）]$|^副标题|^——|[;；,，、:：。.]|"
+            r"^副标题|^——|[;；,，、:：。.．]|"
             r"(?:毕业论文|论文作者|作者|学生|本人)?签名(?=[:：])|日期(?=[:：])|"
             r"^(?:附注|注|单位)(?=[:：])",   # 表注的“注：”改成了“说明：”，单位行去掉了“单位”二字
-            "", s.replace("−", "-").replace("∗", "*").replace("\u200d", "").replace("\u2060", "")))
+            "", s.replace("指导老师", "指导教师").replace("−", "-").replace("∗", "*").replace("\u200d", "").replace("\u2060", "")))
         math_text = lambda p: "".join(t.text or "" for t in p.iter(q("m:t")))
-        out_text = unify(norm("".join(text_of(p) + math_text(p) for p in d.body.iter(W + "p"))).casefold())
+        out_text = unify("".join(clean(text_of(p)) + norm(math_text(p)) for p in d.body.iter(W + "p")).casefold())
+        own_decl = "独创性" in out_text
+        in_toc = False               # 手打的目录：修正时换成自动目录，不算丢
+        in_decl = False              # 原稿里别处的“诚信承诺书”：修正时整页换成学校的声明，文字不同不算丢
         missing = []
         template_note = re.compile(r"字号|号字|黑体|宋体|楷体|仿宋|Times New Roman|磅|行距|居中|顶格|缩进|页边距|样式|"
                                    r"段前|段后|加粗|格式|模板|此处|请在|删除本|替换", re.I)
@@ -1444,17 +2004,29 @@ def check(path, pdf=None, orig=None):
         cover_placeholder = re.compile(r"(题目|姓名|学号|专业|班级|教师)内容|可能存在的次段题目")
         for p in o.body.iter(W + "p"):
             t = norm(text_of(p))
+            if own_decl and re.fullmatch(r"[一-鿿]{0,12}(声明|承诺书?)", t) and "独创性" not in t:
+                in_decl = True
+            elif t in ("摘要", "中文摘要", "内容摘要", "目录") or t.lower() == "abstract" or len(t) > 5 and t in out_text:
+                in_decl = False
+            if in_decl:
+                continue
+            if re.fullmatch(r"目录|目次", t):
+                in_toc = True
+            elif t and in_toc and not re.search(r"(\d|[IVXivx])$", t):
+                in_toc = False
+            if in_toc:
+                continue
             in_box = any(etree.QName(a).localname == "txbxContent" for a in p.iterancestors())
             if in_box and template_note.search(t):
                 continue   # 模板里的格式说明框：修正时按设计删掉
             sn = o.style_name(o.pstyle(p))
             if len(t) < 8 or sn.startswith("toc") or re.search(r"(\.{3,}|…{2,})\d*$", t) or "目录" in sn:
                 continue
-            core = re.sub(r"^(第[一二三四五六七八九十\d]+章|[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[)）]|"
-                          r"\d+(\.\d+)*[、.．]?|[\[［【]\d+[\]］】]|[【\[［](摘要|abstract|关键词|主题词|keywords?)[】\]］][:：]?|"
-                          r"(摘要|abstract)[:：]|(关键[词字]|主题词|key\s*words?)[:：]?)", "", t, flags=re.I)
+            core = re.sub(r"^(第[一二三四五六七八九十\d]+[章节]|[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[)）]|"
+                          r"\d+([.\-－—–]\d+)*[、.．]?|[\[［【]\d+[\]］】]|[【\[［](摘要|abstract|关键词|主题词|keywords?)[】\]］][:：]?|"
+                          r"(摘要|abstract)[:：]|(关键[词字]|主题词|key\s*words?)[:：]?)", "", clean(text_of(p)), flags=re.I)
             probe = unify(core)[:20].casefold()   # 不用 lower()：希腊字母 Σ 在词尾会变成 ς
-            if "更新域" in t or cover_placeholder.search(t):
+            if "更新域" in t or cover_placeholder.search(t) or t.lower() in ("references", "bibliography"):
                 continue
             if probe and probe not in out_text:
                 missing.append(t[:30])
