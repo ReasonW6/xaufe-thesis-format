@@ -54,69 +54,18 @@ NEG_NUMBER = re.compile(r"(?<![A-Za-z0-9_.)\]）}\u2212-])[-\u2212](?=\d)")
 NO_BREAK = "\u200d"
 # 围栏代码块：``` 或 ~~~ 开头（可带语言名），到同样的围栏结束
 FENCE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
-CODE_FONT, CODE_SIZE = "Consolas", 10.5    # 代码：等宽字体，五号
 FIG_TOLERANCE = 0.10                       # 插入宽度与图片原生宽度相差超过 10% 时提醒
 
 
-# ── 表格列宽 ──
-# python-docx 建的表各列等宽、总宽 6 英寸（比版心窄），长短不一的列容易把短列撑空、长列挤成好几行。
-# 这里按内容估列宽（五号字，字宽见 xufe_format.text_width；单元格左右边距共 216 缇），表格占满版心：
-# 放得下时各列按单行所需宽度比例分配；放不下时找最少的折行数 k，使每列都能折成 k 行以内，剩下的宽度按需要分配。
-CELL_PAD = xf.CELL_MARGIN + 40
+# 单元格里不占宽度的 Markdown 标记：估列宽时去掉
 _MARKUP = re.compile(r"\*\*|(?<![A-Za-z0-9_])\*|\$|\\(?=[\[\]])|</?su[pb]>")
-_CJK = "\u2e80-\u9fff\u3000-\u303f\uff00-\uffef"
-_PIECE = re.compile(rf"[{_CJK}]|\s+|[^\s{_CJK}]+")   # 汉字逐字可断，空格处可断，连续的西文不断开
-_text_width = xf.text_width
 
 
-def _lines(text, width):
-    """文字在宽 width（缇）的单元格里折成几行。"""
-    n, cur = 1, 0
-    for piece in _PIECE.findall(text):
-        w = _text_width(piece)
-        if cur and cur + w > width and not piece.isspace():
-            n, cur = n + 1, w
-        else:
-            cur += w
-    return n
-
-
-def _fit(texts, k, lo, hi):
-    """让 texts 里每段文字都折成不超过 k 行所需的最小宽度（hi 一定够用）。"""
-    while hi - lo > 20:
-        mid = (lo + hi) // 2
-        if all(_lines(t, mid) <= k for t in texts):
-            hi = mid
-        else:
-            lo = mid
-    return hi
-
-
-def column_widths(rows, ncols, total=None):
-    total = total or xf.TEXT_WIDTH
-    # 单元格里用 <br> 换行的，每一行分开算宽度
-    cols = [[_MARKUP.sub("", piece) for row in rows for piece in HTML_BR.split(row[k] if k < len(row) else "")]
+def column_widths(rows, ncols):
+    """按内容估各列宽度（算法见 xufe_format.column_widths）。单元格里用 <br> 换行的，每一行分开算。"""
+    cols = [[[_MARKUP.sub("", piece) for piece in HTML_BR.split(row[k] if k < len(row) else "")] for row in rows]
             for k in range(ncols)]
-    want = [max(_text_width(t) for t in c) + CELL_PAD for c in cols]
-    need = [max([_text_width(p) for t in c for p in _PIECE.findall(t) if not p.isspace()], default=0) + CELL_PAD
-            for c in cols]
-    if sum(want) <= total:
-        return [int(w * total / sum(want)) for w in want]
-    if sum(need) >= total:
-        return [int(w * total / sum(need)) for w in need]
-    width = need
-    for k in range(2, 10):
-        trial = [_fit(c, k, n - CELL_PAD, w - CELL_PAD) + CELL_PAD for c, n, w in zip(cols, need, want)]
-        if sum(trial) <= total:
-            width = trial
-            break
-    width = list(width)
-    # 余下的宽度先给差得最少的列，补到一行放得下；剩下的再按差额分给还要折行的列
-    for j in sorted(range(ncols), key=lambda j: want[j] - width[j]):
-        if want[j] - width[j] <= total - sum(width):
-            width[j] = want[j]
-    spare, extra = total - sum(width), [w - x for w, x in zip(want, width)]
-    return [int(x + spare * e / sum(extra)) for x, e in zip(width, extra)]
+    return xf.column_widths([sum(c, []) for c in cols], [c[0] for c in cols] if len(rows) > 1 else None)
 
 
 # 表题与表格之间的单位行：“单位：万元”“（单位：%）”
@@ -388,34 +337,15 @@ class Builder:
                       "或把 {width=} 改成原生宽度；截图之类没法重画的可以忽略")
 
     def code_block(self, code):
-        """围栏代码块：每行一段，等宽字体原样输出（缩进、空格照留），不解析标题、公式、引用和行内标记。
-        role 为 other：格式引擎原样保留，自检按等宽字体认出是代码、不按正文查。"""
+        """围栏代码块：每行一段，原样输出（缩进、空格照留），不解析标题、公式、引用和行内标记。
+        role 为 code，字体行距由格式引擎统一设。"""
         if not code:
             return
-        keep_together = len(code) <= 25    # 短代码不跨页断开（长的允许跨页）
-        for k, text in enumerate(code):
+        for text in code:
             p = OxmlElement("w:p")
-            if keep_together and k < len(code) - 1:
-                xf.set_ppr(p, "keepNext")
-            xf.set_ppr(p, "snapToGrid", val=0)
-            xf.set_ppr(p, "spacing", before=120 if k == 0 else 0, after=120 if k == len(code) - 1 else 0,
-                       line=240, lineRule="auto")
-            xf.set_ppr(p, "ind", left=0, right=0, firstLine=0)
-            xf.set_ppr(p, "jc", val="left")
-            mark = OxmlElement("w:rPr")    # 段落标记也用代码字号，空行和代码行一样高
-            p.find(W("pPr")).append(mark)
-            for rPr in (mark,) if not text else (mark, None):
-                if rPr is None:
-                    r = xf.make_run(text, cjk_hint=False)
-                    rPr = OxmlElement("w:rPr")
-                    r.insert(0, rPr)
-                    p.append(r)
-                xf._set_child(rPr, "rFonts", xf.RPR_ORDER, ascii=CODE_FONT, hAnsi=CODE_FONT, cs=CODE_FONT,
-                              eastAsia=xf.SONG)
-                xf._set_child(rPr, "sz", xf.RPR_ORDER, val=int(CODE_SIZE * 2))
-                xf._set_child(rPr, "szCs", xf.RPR_ORDER, val=int(CODE_SIZE * 2))
-            self.add(p, "p", "other")
-        self.rep.count("代码块按等宽字体（Consolas 五号）原样输出，不套正文格式")
+            if text:
+                p.append(xf.make_run(text, cjk_hint=False))
+            self.add(p, "p", "code")
 
     def table(self, caption, rows, unit=None):
         self.tbl += 1

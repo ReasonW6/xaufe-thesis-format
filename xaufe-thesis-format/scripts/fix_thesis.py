@@ -113,6 +113,7 @@ class Feat:
         self.brk_before = self.brk_after = False
         self.level = None
         self.heading_look = False
+        self.plain_code = False     # 用正文字体贴进来的代码（mark_plain_code 判定）
         if b.kind != "p":
             return
         p = b.el
@@ -153,7 +154,10 @@ class Feat:
         if re.search(r"(?:[\.…·]{3,}|\t)\s*(?:\d+|[ivxlIVXL]+)$", self.text.strip()):
             self.tocish = True
         self.capstyle = bool(CAPTION_STYLE.search(name))
-        self.code = bool(self.n) and (bool(CODE_STYLE.search(name)) or _mono_ratio(p) >= 0.6)
+        mono = _mono_ratio(p)
+        # 句子里夹着一长串等宽字体的函数名（“调用 model.predict_proba(X) 即可。”）仍是正文
+        self.code = bool(self.n) and (bool(CODE_STYLE.search(name)) or mono >= 0.95 or mono >= 0.6 and not any(
+            xf.code_score(ln) is None for ln in xf.para_lines(p)))
         self.heading_look = self.center or _looks_heading(p)
 
 
@@ -178,6 +182,68 @@ def _looks_heading(p):
         return True
     rf = prop(runs[0], "rFonts")
     return rf is not None and bool(re.search("黑体|hei", " ".join(rf.attrib.values()), re.I))
+
+
+def mark_plain_code(blocks, feats):
+    """找出用正文字体贴进来的代码：连续几段都像代码（见 xufe_format.code_score），中间可以有空行，
+    也可以夹着几行已经是等宽字体的；整段都是等宽字体的前面已经标成 code，不归这里管。"""
+    run = []        # [(下标, 各行得分)]
+
+    def close():
+        while run and not any(run[0][1]):
+            run.pop(0)
+        while run and not any(run[-1][1]):
+            run.pop()
+        if any(not feats[i].code for i, _ in run) and xf.looks_code([x for _, sc in run for x in sc]):
+            for i, _ in run:
+                feats[i].plain_code = True
+        run.clear()
+
+    for i, (b, f) in enumerate(zip(blocks, feats)):
+        if f.blank and not f.brk_before and not f.brk_after:
+            continue
+        ok = b.kind == "p" and f.n and not (f.img or f.math or f.tocish or f.capstyle or f.level)
+        scores = [xf.code_score(ln) for ln in xf.para_lines(b.el) if ln.strip()] if ok else [None]
+        if ok and f.code:
+            scores = [x or 0 for x in scores]
+        if None in scores:
+            close()
+        else:
+            run.append((i, scores))
+    close()
+
+
+def cover_title_without_label(blocks, forced):
+    """封面题目行没写“论文题目：”时认出题目：和摘要页的题目一致；摘要页没有题目时，看是不是姓名等信息上方
+    唯一的一两行短文字（排除校名、届别、“毕业论文”等）。"""
+    n = next((i for i, b in enumerate(blocks) if b.zone != "cover"), len(blocks))
+    front = [(i, b) for i, b in enumerate(blocks[:n]) if b.kind == "p" and b.role != "blank"]
+    if any(b.role == "cover_title" for _, b in front) or not any(b.role == "cover_info" for _, b in front):
+        return
+    runs, cur = [], []
+    for i, b in front:
+        t = b.text.strip()
+        if b.role == "cover" and i not in forced and norm(t) and norm(t) not in cover._FIXED \
+                and not xf.SUBTITLE.match(t) and re.search(r"[\u4e00-\u9fff]", t):
+            cur.append(b)
+        elif cur:
+            runs.append(cur)
+            cur = []
+        if b.role == "cover_info":
+            break
+    strip = lambda x: re.sub(r"[“”\"'《》：:，,、\-—–]", "", norm(x))
+    known = next((strip(b.text) for b in blocks if b.role == "zh_title"), "")
+    if known:
+        hit = next((r[a:z] for r in runs for a in range(len(r)) for z in range(a + 1, len(r) + 1)
+                    if strip("".join(b.text for b in r[a:z])) == known), None)
+        why = "和摘要页的题目一致（原稿没写“论文题目：”）"
+    else:
+        hit = runs[0] if len(runs) == 1 and len(runs[0]) <= 2 and 6 <= len(norm("".join(b.text for b in runs[0]))) <= 60 \
+            and not any(re.search(r"(?:大学|学院|系|专业)$|毕业(?:论文|设计)|学位|届|[:：。；;]|日期", norm(b.text))
+                        or DATE_LIKE.search(norm(b.text)) for b in runs[0]) else None
+        why = "⚠ 原稿没写“论文题目：”，按位置认作题目"
+    for b in hit or []:
+        b.role, b.why = "cover_title", why
 
 
 def extract_blocks(doc):
@@ -270,6 +336,7 @@ def detect(doc, blocks, forced=None):
     forced = forced or {}
     st = StyleInfo(doc)
     feats = [Feat(b, st) for b in blocks]
+    mark_plain_code(blocks, feats)
     toc_span = _toc_field_span(blocks, feats)
 
     short = [f for f in feats if f.n and len(f.n) <= 40 and f.n[-1] not in END_PUNCT]
@@ -363,8 +430,10 @@ def detect(doc, blocks, forced=None):
 
         if zone == "toc" and f.tocish:
             return "toc", "目录条目"
+        if f.plain_code and zone in ("body", "appendix"):
+            return "code", "像程序代码（原稿用的是正文字体）"
         if f.code:
-            return "other", "代码段落（保持原样）"
+            return "code", "代码段落"
         # —— 各部分的标志性标题 ——
         if zone in ("cover", "decl") and "独创性" in n and "声明" in n and len(n) <= 40:
             if pj is not None and feats[pj].n == "西安财经大学":
@@ -458,7 +527,7 @@ def detect(doc, blocks, forced=None):
 
         # —— 正文、附录、致谢 ——
         if f.math and (b.el.find(".//" + qn("m:oMathPara")) is not None
-                       or re.fullmatch(r"[（(]?[\d\.\-—]*[)）]?", n)):
+                       or re.fullmatch(r"[（(]?[\d\.\-—]*[)）]?", n) or xf.EQ_ONLY_LABEL.match(f.text)):
             return "equation", "独立公式"
         if not f.img and xf.EQ_NUM.match(f.text.strip()):
             return "equation", "行末带编号的公式"
@@ -540,12 +609,18 @@ def detect(doc, blocks, forced=None):
             role, why = classify(i, b, f)
         b.role, b.why = role, why
         zone = zt.feed(role)
+    for i, b in enumerate(blocks):         # 代码中间的空行跟着代码走
+        if b.role == "blank" and i and blocks[i - 1].role == "code" and not feats[i].brk_before and not feats[i].brk_after:
+            nj = next_content(i)
+            if nj is not None and blocks[nj].role == "code":
+                b.role = "code"
     xf.compute_zones(blocks)
+    cover_title_without_label(blocks, forced)
     return blocks
 
 
 _PRE_BODY_ZONES = ("cover", "decl", "zh_abs", "en_abs", "toc")
-_COLLAPSE = {"body", "ref_item", "toc", "cover", "decl_body", "other"}
+_COLLAPSE = {"body", "ref_item", "toc", "cover", "decl_body", "other", "code"}
 _WHY_TEXT = {"STRIP_ZH": "去掉段首“摘要”标签", "STRIP_EN": "去掉段首“Abstract”标签",
              "SPLIT_ZH": "段首“摘要”标签拆成单独的标题", "SPLIT_EN": "段首“Abstract”标签拆成单独的标题",
              "SPLIT_APPX": "“附录X 标题”拆成两行", "MOVE_UP": "题目移到摘要标题上方",
@@ -649,8 +724,8 @@ def restructure(doc, blocks, rep):
             continue
         if any(x.role in ("zh_title", "zh_subtitle") and x.zone == "zh_abs" for x in blocks[max(0, i - 5):i]):
             continue
-        cov = next((x for x in blocks if x.role == "cover_title"), None)
-        t = re.sub(r"^\s*(?:论文)?题\s*目\s*[:：]\s*", "", xf.para_text(cov.el)).strip() if cov else ""
+        cov = "".join(xf.para_text(x.el).strip() for x in blocks if x.role == "cover_title")
+        t = re.sub(r"^\s*(?:论文)?题\s*目\s*[:：]\s*", "", cov).strip()
         if len(norm(t)) >= 4:
             sub = next((xf.SUBTITLE.sub("——", x.text, 1) for x in blocks
                         if x.zone == "cover" and x.role == "cover" and xf.SUBTITLE.match(x.text)), None)
@@ -885,7 +960,8 @@ def main():
         xf.compute_zones(blocks)
         blocks = cover.replace(doc, blocks, rep)
     relocate_captions(blocks, rep)
-    xf.format_document(doc, blocks, rep, renumber=not a.keep_heading_numbers)
+    blocks = xf.format_document(doc, blocks, rep, renumber=not a.keep_heading_numbers)
+    xf.italic_variables(blocks, rep)
     os.makedirs(os.path.dirname(os.path.abspath(a.output)), exist_ok=True)
     doc.save(a.output)
     report_path = a.report or os.path.splitext(a.output)[0] + "_格式报告.md"

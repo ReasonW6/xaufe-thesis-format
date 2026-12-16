@@ -38,6 +38,35 @@ try {
   foreach ($types in @(@(12, 63), @(3, 37, 72))) {
     foreach ($f in $doc.Fields) { if ($types -contains $f.Type) { $null = $f.Update() } }
   }
+  # 图题、表格正好排到页尾时，它后面的空行会落到下一页页首，看着像多空了一行。把这种空行换成同样高的段落间距：
+  # 间距在页首、页尾不占位置；以后内容增删、图表挪回页中间时，仍然是“与下文留一空行”。
+  if ($doc.TablesOfContents.Count -ge 1) {
+    $bodySec = $doc.TablesOfContents.Item(1).Range.Sections.Item(1).Index + 1
+    if ($bodySec -le $doc.Sections.Count) {
+      $r = $doc.Sections.Item($bodySec).Range
+      $r.Collapse(1)
+      $pg = $r.Information(3) + 1
+      $top = 0
+      while ($pg -le $doc.ComputeStatistics(2)) {
+        $p = $doc.Range().GoTo(1, 1, $pg).Paragraphs.Item(1)
+        $prev = $p.Previous(1)
+        $next = $p.Next(1)
+        if ($p.Range.Text -eq "`r" -and -not $p.PageBreakBefore -and $prev -and $next -and -not $next.PageBreakBefore `
+            -and $prev.Range.Text.IndexOf([char]12) -lt 0 -and $prev.Range.Text -ne "`r" `
+            -and $prev.Range.Sections.Item(1).Index -eq $p.Range.Sections.Item(1).Index) {
+          $afterTable = $prev.Range.Information(12)
+          if (-not ($afterTable -and $next.Range.Information(12))) {
+            if ($afterTable) { $next.SpaceBefore = $p.LineSpacing } else { $prev.SpaceAfter = $p.LineSpacing }
+            $null = $p.Range.Delete()
+            $doc.Repaginate()
+            $top++
+          }
+        }
+        $pg++
+      }
+      if ($top) { "TOPBLANK=" + $top }
+    }
+  }
   # 规范：目录、正文从奇数页起排。Word 的“奇数页分节符”按页码判断，页码重排为 1 后不起作用，
   # 所以这里按物理页判断；XUFE_PAD=1 时在前一节末尾补一个空白页。
   if ($doc.TablesOfContents.Count -ge 1) {
@@ -658,7 +687,7 @@ def refresh(a):
         doc.save(a.docx)
     out = _run_word(PS_REFRESH, a.docx, a.pdf, pad=a.pad_odd, cont=not a.no_continued)
     cont_total, cont_skipped = 0, []
-    padded = [ln for ln in (out or "").splitlines() if ln.startswith("PADDED=")]
+    padded = [ln for ln in (out or "").splitlines() if ln.startswith(("PADDED=", "TOPBLANK="))]
     for _ in range(8):   # 拆一次可能让下半部分又跨页，反复到没有跨页的表为止
         if out is None or a.no_continued:
             break
@@ -673,17 +702,19 @@ def refresh(a):
         doc.save(a.docx)
         cont_total += n
         out = _run_word(PS_REFRESH, a.docx, a.pdf, pad=a.pad_odd, cont=True)
-        padded += [ln for ln in (out or "").splitlines() if ln.startswith("PADDED=")]
+        padded += [ln for ln in (out or "").splitlines() if ln.startswith(("PADDED=", "TOPBLANK="))]
     if cont_total:
         print(f"有表格跨页：拆开了 {cont_total} 处，下一页加了“续表N”并重复表头")
     for x in cont_skipped:
         print(f"{x}跨页了，但没能自动加续表，请人工处理")
     if out is not None:
         print("已用 Word 更新目录与域。")
-        out = "\n".join([ln for ln in out.splitlines() if not ln.startswith("PADDED=")] + padded)
+        out = "\n".join([ln for ln in out.splitlines() if not ln.startswith(("PADDED=", "TOPBLANK="))] + padded)
         for line in out.splitlines():
             if line.startswith("PAGES="):
                 print(f"全文共 {line[6:]} 页")
+            elif line.startswith("TOPBLANK="):
+                print(f"有 {line[9:]} 处图表正好排到页尾，后面的空行落到了下一页页首：改成同样高的段落间距，页首不再多空一行")
             elif line.startswith("PADDED="):
                 print(f"已在{NAMES.get(line[7:], line[7:])}之前补入一个空白页")
             elif line.startswith("START "):

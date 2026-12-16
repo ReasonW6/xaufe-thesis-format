@@ -238,6 +238,10 @@ def parse(blocks):
             n = norm(t)
             if not n:
                 continue
+            if b.role == "cover_title" and not _FIELD_RE[0][1].match(t):   # 题目行没写“论文题目：”
+                title_parts.append(t)
+                in_title = False
+                continue
             if n in _FIXED:
                 in_title = False
                 continue
@@ -270,7 +274,9 @@ def parse(blocks):
                     if not _PLACEHOLDER.match(n):
                         title_parts.append(t)
                     continue
-                return None, f"封面上有认不出的一行“{n[:16]}”"
+                hint = "" if title_parts or "title" in meta else \
+                    "；封面上没写“论文题目：”，这一行要是题目，用 --set 编号=cover_title 指定后重跑"
+                return None, f"封面上有认不出的一行“{n[:16]}”{hint}"
     if not title_parts and "title" not in meta and not any(k in meta for k, _ in INFO_FIELDS):
         return None, "封面上没找到“论文题目”和姓名等信息"
     meta["title"] = "".join(title_parts).strip()

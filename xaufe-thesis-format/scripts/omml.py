@@ -8,11 +8,14 @@
 
 按《撰写规范》：代表变量的字母用斜体（OMML 默认），微分号 d、圆周率 π、自然底数 e、矩阵转置 T 用正体
 ——这几个按位置自动识别（积分里的 dx、分式里的 dy/dx、e 的上标、上标单独的 T），也可以用 \\mathrm{} 明确写。
+规范还要求“公式中的字体字号要与正文中的一致”：字母、数字用 Times New Roman（conform 处理，生成的公式和原稿里的
+Word 公式都适用），运算符、括号、求和号这些正文字体里没有或不配套的符号仍用 Word 的公式字体。
 
   latex_to_omath(src)            -> <m:oMath>（行内公式）
   latex_to_omath_para(src)       -> <m:oMathPara>（独立成行的公式，显示模式）
   text_to_latex(segments)        -> 把 Word 里的文字公式（带上下标格式的 run）转成 LaTeX，再交给上面两个函数
 """
+import copy
 import re
 
 from lxml import etree
@@ -696,6 +699,171 @@ def _node_xml(n, parent):
             _box(ea, "e", r)
     else:
         raise LatexError(f"内部错误：未知节点 {k}")
+
+
+# —— 字体与正文一致 ——
+TEXT_FONT = "Times New Roman"
+FUNCTIONS = {"sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh", "log", "ln",
+             "lg", "exp", "lim", "max", "min", "sup", "inf", "arg", "argmax", "argmin", "det", "dim", "ker", "gcd", "mod",
+             "sgn", "sign", "tr", "rank", "diag", "Re", "Im", "Pr", "Var", "Cov", "softmax", "sigmoid"}
+_LETTER = re.compile(r"[A-Za-z\u0370-\u03ff]")
+_PIECES = re.compile(r"[A-Za-z]+|[\u0370-\u03ff]+|\d+(?:\.\d+)?|[^A-Za-z\u0370-\u03ff\d]+")
+
+
+def _sty_of(r):
+    e = r.find(M("rPr") + "/" + M("sty"))
+    return e.get(M("val")) if e is not None else "i"
+
+
+def _run_text(r):
+    return "".join(t.text or "" for t in r.findall(M("t")))
+
+
+def merge_runs(om):
+    """相邻、格式相同的公式文字并成一个 run：Word 会把“TP”拆成几个 run，不并起来认不出是一个缩写。"""
+    def sig(r):
+        rp, wr = r.find(M("rPr")), r.find(Wq("rPr"))
+        s = b"" if rp is None else etree.tostring(rp, with_tail=False)
+        if rp is not None and rp.find(M("nor")) is not None and wr is not None:
+            s += etree.tostring(wr, with_tail=False)      # “普通文本”的斜体写在 w:rPr 里，不同的不能并
+        return s
+    for r in list(om.iter(M("r"))):
+        n = r.getnext()
+        while n is not None and n.tag == M("r") and sig(n) == sig(r) and r.getparent() is not None \
+                and not any(x.tag not in (M("rPr"), Wq("rPr"), M("t")) for y in (r, n) for x in y) \
+                and n.find(M("rPr") + "/" + M("aln")) is None and r.find(M("t")) is not None:
+            t = r.find(M("t"))
+            t.text = _run_text(r) + _run_text(n)
+            t.set(XML_SPACE, "preserve")
+            for x in r.findall(M("t"))[1:]:
+                r.remove(x)
+            n.getparent().remove(n)
+            n = r.getnext()
+
+
+def _in_integral(r):
+    for a in r.iterancestors():
+        if a.tag == M("e") and a.getparent().tag == M("nary"):
+            ch = a.getparent().find(M("naryPr") + "/" + M("chr"))
+            if ch is None or ch.get(M("val")) in INTEGRALS:
+                return True
+        if a.tag == M("oMath"):
+            break
+    x = r.getprevious()                     # Word 里被积式常写在积分号后面，不在它的“作用范围”里
+    while x is not None:
+        if x.tag == M("nary"):
+            ch = x.find(M("naryPr") + "/" + M("chr"))
+            if ch is None or ch.get(M("val")) in INTEGRALS:
+                return True
+        x = x.getprevious()
+    return False
+
+
+def _upright_at(r, text, names):
+    """这个 run 里哪些位置的字母要用正体：π、转置 T、自然底数 e、微分号 d、函数名、缩写（names）。"""
+    up = {k for k, c in enumerate(text) if c == "π"}
+    parent = r.getparent()
+    alone = len(parent.findall(M("r"))) == 1 and all(c.tag in (M("r"), M("ctrlPr"), M("argPr")) for c in parent)
+    if text == "T" and parent.tag == M("sup") and alone and parent.getparent().tag in (M("sSup"), M("sSubSup")):
+        up.add(0)                          # 求和号上限的 T（parent 是 nary）是变量，不算转置
+    if text == "e" and parent.tag == M("e") and alone and parent.getparent().tag in (M("sSup"), M("sSubSup")):
+        up.add(0)
+    if "d" in text:
+        if _in_integral(r):
+            up |= {m.start() for m in re.finditer(r"d(?=[A-Za-z\u03b1-\u03c9](?![A-Za-z])|(?:[a-z]d)+[a-z])", text)}
+        if parent.tag in (M("num"), M("den")) and text[0] == "d":
+            f = parent.getparent()
+            first = ["".join(t.text or "" for t in f.find(M(x)).iter(M("t")))[:1] for x in ("num", "den")]
+            if first == ["d", "d"] and r is parent.find(M("r")):
+                up.add(0)
+    for m in re.finditer(r"[A-Za-z]{2,}", text):
+        if m.group(0) in names or m.group(0) in FUNCTIONS:
+            up |= set(range(*m.span()))
+    return up
+
+
+def conform(om, names=()):
+    """公式字体与正文一致：字母、数字改用 Times New Roman（变量斜体，规范点名的 d、π、e、T 和函数名、缩写正体），
+    去掉手工设的字号、颜色。做法是把它们设成公式里的“普通文本”——Word 的公式区只认数学字体，不这样设换不了。
+    names：这个公式里当缩写用的多字母（如 TP、Gini）。返回有没有改动。"""
+    before = etree.tostring(om)
+    merge_runs(om)
+    for rPr in om.iter(Wq("rPr")):
+        for tag in ("sz", "szCs", "color", "highlight", "shd"):
+            for x in rPr.findall(Wq(tag)):
+                rPr.remove(x)
+    for d in om.iter(M("d")):              # 括号的字体单独写明，否则跟着里面的文字变成斜体
+        pr = d.find(M("dPr"))
+        if pr is None:
+            pr = _el("dPr")
+            d.insert(0, pr)
+        ctrl = pr.find(M("ctrlPr"))
+        if ctrl is None:
+            rf = etree.SubElement(etree.SubElement(_el("ctrlPr", pr), Wq("rPr")), Wq("rFonts"))
+            rf.set(Wq("ascii"), MATH_FONT)
+            rf.set(Wq("hAnsi"), MATH_FONT)
+    for r in list(om.iter(M("r"))):
+        rp, text = r.find(M("rPr")), _run_text(r)
+        if rp is not None and rp.find(M("nor")) is not None:
+            rf = r.find(Wq("rPr") + "/" + Wq("rFonts"))
+            if rf is not None and rf.get(Wq("ascii")) not in (None, TEXT_FONT):
+                rf.set(Wq("ascii"), TEXT_FONT)
+                rf.set(Wq("hAnsi"), TEXT_FONT)
+            continue
+        if not re.search(r"[A-Za-z\u0370-\u03ff\d]", text) or rp is not None and rp.find(M("scr")) is not None:
+            continue
+        sty, up = _sty_of(r), _upright_at(r, text, names)
+        out, at = [], 0
+        for seg in _PIECES.findall(text):
+            parts = []                     # 同一串字母里，正体和斜体分开
+            if _LETTER.match(seg):
+                for k, ch in enumerate(seg):
+                    ital = "i" in sty and at + k not in up
+                    if parts and parts[-1][1] == ital:
+                        parts[-1][0] += ch
+                    else:
+                        parts.append([ch, ital])
+            else:
+                parts.append([seg, False])
+            at += len(seg)
+            for piece, ital in parts:
+                nr = _el("r")
+                if _LETTER.match(piece) or piece[0].isdigit():
+                    _el("nor", _el("rPr", nr))
+                    wr = etree.SubElement(nr, Wq("rPr"))
+                    rf = etree.SubElement(wr, Wq("rFonts"))
+                    for a in ("ascii", "hAnsi", "cs"):
+                        rf.set(Wq(a), TEXT_FONT)
+                    if "b" in sty:
+                        etree.SubElement(wr, Wq("b"))
+                    if ital:
+                        etree.SubElement(wr, Wq("i"))
+                else:
+                    for x in (rp, r.find(Wq("rPr"))):
+                        if x is not None:
+                            nr.append(copy.deepcopy(x))
+                t = _el("t", nr)
+                t.text = piece
+                t.set(XML_SPACE, "preserve")
+                out.append(nr)
+        for tag in ("brk", "aln"):         # 换行、对齐标记只留在第一段上
+            mark = rp.find(M(tag)) if rp is not None else None
+            if mark is not None:
+                for nr in out:
+                    for x in nr.findall(M("rPr") + "/" + M(tag)):
+                        x.getparent().remove(x)
+                out[0].find(M("rPr")).append(copy.deepcopy(mark))      # rp 在，每一段就都有 m:rPr
+        for nr in out:
+            r.addprevious(nr)
+        r.getparent().remove(r)
+    # 公式以斜体字母开头时，Word 会把后面的括号、求和号、根号也画斜：用公式自带的“框”（m:box，不显示）包住开头的字母
+    first = om[0] if len(om) else None
+    if first is not None and first.tag == M("r") and first.find(Wq("rPr") + "/" + Wq("i")) is not None \
+            and any(True for _ in om.iter(M("d"), M("nary"), M("rad"))):
+        box = _el("box")
+        om.insert(0, box)
+        _el("e", box).append(first)
+    return etree.tostring(om) != before
 
 
 def parse(src, unknown=None):

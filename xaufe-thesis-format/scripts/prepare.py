@@ -234,7 +234,7 @@ def endnotes_to_footnotes(doc, rep):
     _save_blob(end_part, end_root)
     _save_blob(fpart, froot)
     n = len(mapping)
-    rep.count(f"尾注改为脚注（规范：注释采用脚注，注号 ①②③ 每页重排），共 {n} 条", 1)
+    rep.count(f"尾注改为脚注（规范：注释采用脚注，注号 ①②③），共 {n} 条", 1)
     if bib and bib * 2 >= n:
         rep.warn(f"原来的 {n} 条尾注里有 {bib} 条像参考文献条目（带 [J] [M] 等标志）。已按规范改成脚注；"
                  "如果它们其实是参考文献，应改为文末“参考文献”列表 + 正文上角标 [n] 引用")
