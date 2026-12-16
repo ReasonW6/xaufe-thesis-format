@@ -600,7 +600,7 @@ def _split_tables(doc, splits):
                 unit = prev                # 表题和表格之间的单位行（“万元”“%”）：续表上方也写上
             prev = prev.getprevious()
         if k <= len(header) or num is None:
-            skipped.append(f"第 {ti} 个表格" + ("（上方没找到“表N”表题）" if num is None else "（表头太高，没法拆）"))
+            skipped.append(f"第 {ti} 个表格" + ("（上方没找到“表N”表题）" if num is None else "（第一页只放得下表头，没法拆）"))
             continue
         t2 = OxmlElement("w:tbl")
         for child in tbl:

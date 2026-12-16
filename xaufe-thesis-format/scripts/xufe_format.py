@@ -204,7 +204,7 @@ def strip_indent_spaces(p):
     return True
 
 
-EQ_NUM = re.compile(r"^(?P<f>[^一-鿿]*?[=＝≤≥<>][^一-鿿]*?)[\s　]+(?P<n>[（(](?:附录\d+-|[A-Z][-.]?)?\d+(?:[-.]\d+)?[)）])$")
+EQ_NUM = re.compile(r"^(?P<f>[^一-鿿]*?(?:[=＝≤≥<>≈≠∝∈≡]|[A-Za-zα-ωΑ-Ω\d)\]}]\s*[~∼→]\s*[A-Za-zα-ωΑ-Ω(])[^一-鿿]*?)[\s　]+(?P<n>[（(](?:附录\d+-|[A-Z][-.]?)?\d+(?:[-.]\d+)?[)）])$")
 
 
 def tab_equation(p):
@@ -262,7 +262,7 @@ def figure_table_paras(tbl):
 
 def figure_layout(tbl):
     """排图用的表格（原稿自己用表格并排的图，或另存为 .doc 后丢了标记的并排图表格）：
-    每段要么只有图片，要么只有图题“图N …”，至少一张图、一个图题，没有别的文字，也没有嵌套表格。"""
+    每段要么只有图片，要么只有图题“图N …”或子图题“(a) …”，至少一张图、一个图题，没有别的文字，也没有嵌套表格。"""
     if is_figure_table(tbl) or tbl.find(".//" + W("tc") + "/" + W("tbl")) is not None:
         return False
     pics = caps = 0
@@ -275,7 +275,7 @@ def figure_layout(tbl):
                 pics += 1
             elif t:
                 m = CAPTION_RE.match(t)
-                if not m or m.group(2) != "图" or m.group(1):
+                if not (_SUB_CAPTION.match(t) and len(t) <= 40) and (not m or m.group(2) != "图" or m.group(1)):
                     return False
                 caps += 1
     return pics >= 1 and caps >= 1
@@ -355,11 +355,116 @@ def format_figure_table(tbl, S, keep_rstyles, rep):
         reset_ppr(p, S["figure"])
         set_ppr(p, "keepNext")        # 图与下一行的图题不分页
         if tcw is not None and tcw.get(W("w"), "").isdigit():
-            fit_images(p, rep, limit=int(tcw.get(W("w"))) - 2 * CELL_MARGIN)
+            fit_images(p, rep, limit=int(tcw.get(W("w"))) - CELL_MARGIN)
     for p in caps:
         reset_ppr(p, S["caption"])
         clean_runs(p, keep_rstyles, bold="drop")
     rep.count("并排的图（各自有图题）：无框线表格，图在上、图题在各自的图下方居中")
+
+
+_SUB_CAPTION = re.compile(r"[（(][a-zA-Z\d][)）]")
+
+
+def _unnumbered_where(blocks):
+    """没有编号的公式在哪儿：前面一段的开头几个字。"""
+    out = []
+    for i, b in enumerate(blocks):
+        if b.role == "equation" and b.kind == "p" and "\t" not in para_text(b.el):
+            prev = next((norm(x.text) for x in reversed(blocks[:i]) if x.kind == "p" and norm(x.text)), "")
+            out.append(f"“…{prev[-12:]}”之后")
+    return f"（{'、'.join(out[:5])}{'等 %d 处' % len(out) if len(out) > 5 else ''}）" if out else ""
+
+
+_M_EDGE = (qn("m:r"), qn("m:d"))
+
+
+def hash_labels(blocks, rep):
+    """Word 365 的公式编号写法“公式#(1)”（回车后编号自动靠右，存成只有一行的 eqArr）：编号拿到公式外面，按普通编号排。
+    编号单独写成下一段（右对齐的一行“(4-3)”）的，接到公式后面。"""
+    for b in blocks:
+        for pr in b.el.iter(qn("m:eqArrPr")):        # 分段函数里的“最大分布”会把各行撑到整行宽，等号前的部分被挤到上一行
+            if pr.getparent().getparent().tag != qn("m:oMath"):
+                for x in pr.findall(qn("m:maxDist")):
+                    pr.remove(x)
+        if b.kind != "p" or b.role != "equation":
+            continue
+        for arr in list(b.el.iter(qn("m:eqArr"))):
+            rows = arr.findall(qn("m:e"))
+            if len(rows) != 1 or arr.getparent().tag != qn("m:oMath"):
+                continue
+            kids = [c for c in rows[0] if c.tag != qn("m:argPr")]
+            at = next((k for k, c in enumerate(kids) if c.tag == qn("m:r") and "#" in "".join(
+                t.text or "" for t in c.findall(qn("m:t")))), None)
+            if at is None:
+                continue
+            t = next(t for t in kids[at].findall(qn("m:t")) if "#" in (t.text or ""))
+            head, tail = t.text.split("#", 1)
+            label = tail + "".join("(" + "".join(x.text or "" for x in c.iter(qn("m:t"))) + ")" if c.tag == qn("m:d")
+                                   else "".join(x.text or "" for x in c.iter(qn("m:t"))) for c in kids[at + 1:])
+            if not re.fullmatch(r"\s*" + EQ_LABEL.pattern, label):
+                continue
+            t.text = head
+            for c in kids[at + 1:] + ([kids[at]] if not head else []):
+                rows[0].remove(c)
+            for c in [c for c in rows[0] if c.tag != qn("m:argPr")]:
+                arr.addprevious(c)
+            arr.getparent().remove(arr)
+            b.el.append(make_run(" " + label.strip()))
+            rep.count("Word 自带的公式编号（公式#(1)）换成和其他公式一样的编号")
+    out, i = [], 0
+    while i < len(blocks):
+        b = blocks[i]
+        out.append(b)
+        i += 1
+        if b.kind != "p" or b.role != "equation" or EQ_LABEL.search(para_text(b.el)) or has_field(b.el):
+            continue
+        j = next((k for k in range(i, len(blocks)) if blocks[k].role != "blank"), None)
+        if j is None or blocks[j].kind != "p" or blocks[j].zone != b.zone or has_field(blocks[j].el) \
+                or not re.fullmatch(EQ_LABEL.pattern, blocks[j].text.strip()):
+            continue
+        b.el.append(make_run(" " + blocks[j].text.strip()))
+        for x in blocks[i:j + 1]:
+            x.el.getparent().remove(x.el)
+        i = j + 1
+        rep.count("单独写成一行的公式编号接到公式后面")
+    return out
+
+
+def subfigure_rows(blocks, rep):
+    """一段里并排几张图、下一段用空格或制表位写着“(a)……(b)……”：换成并排图表格，子图题落在各自的图下方。"""
+    out, i = [], 0
+    while i < len(blocks):
+        b = blocks[i]
+        out.append(b)
+        i += 1
+        if b.kind != "p" or b.role != "figure" or b.zone not in ("body", "appendix"):
+            continue
+        j = i
+        while j < len(blocks) and blocks[j].kind == "p" and blocks[j].role == "blank":
+            j += 1
+        pics = [r for r in b.el.findall(W("r")) if r.find(W("drawing")) is not None and r.find(".//" + W("txbxContent")) is None]
+        if j >= len(blocks) or len(pics) < 2 or norm(b.text) or blocks[j].kind != "p" or has_field(blocks[j].el) \
+                or not _SUB_CAPTION.match(blocks[j].text.strip()):
+            continue
+        t = blocks[j].text
+        cuts = [m.start() for m in _SUB_CAPTION.finditer(t)] + [len(t)]
+        if len(cuts) - 1 != len(pics):
+            continue
+        tbl, ps, caps = figure_table(len(pics))
+        for r, p, cap, a, z in zip(pics, ps, caps, cuts, cuts[1:]):
+            for br in r.findall(W("tab")):
+                r.remove(br)
+            p.append(r)
+            cap.append(make_run(t[a:z].strip(" \t　；;，,")))
+        b.el.addprevious(tbl)
+        for x in [b] + blocks[i:j + 1]:
+            x.el.getparent().remove(x.el)
+        nb = Block(tbl, "tbl", "fig_tbl")
+        nb.zone, nb.brk = b.zone, b.brk
+        out[-1] = nb
+        i = j + 1
+        rep.count("并排的图：(a)(b) 子图题放到各自的图下方居中")
+    return out
 
 
 def equation_table(math, label, style_id):
@@ -440,6 +545,34 @@ def para_segments(p, stop=None):
     return out
 
 
+def _segment_lines(p, stop):
+    """同 para_segments，按段内的软回车分行；空行不算。"""
+    out, n = [[]], 0
+    for r in iter_runs(p):
+        va = r.find(W("rPr") + "/" + W("vertAlign"))
+        va = va.get(W("val")) if va is not None else None
+        for c in r:
+            if c.tag == W("br"):
+                out.append([])
+            elif c.tag in (W("t"), W("tab"), W("noBreakHyphen")):
+                text = " " if c.tag == W("tab") else "-" if c.tag == W("noBreakHyphen") else (c.text or "")
+                text = text[:max(0, stop - n)]
+                n += len(text)
+                if text:
+                    out[-1].append((text, va))
+    return [x for x in out if norm("".join(t for t, _ in x))]
+
+
+def _align_mark(src):
+    """在第一个不在花括号里的等号前面加对齐标记 &。"""
+    depth = 0
+    for k, ch in enumerate(src):
+        depth += (ch == "{") - (ch == "}")
+        if ch in "=＝" and not depth:
+            return src[:k] + "&" + src[k:]
+    return "&" + src
+
+
 def text_equation_to_table(p, style_id):
     """把 Word 里打成文字的公式（如“y = ax + b    (1)”）换成 Word 公式表格。返回新表格；不是文字公式返回 None。"""
     import omml
@@ -452,7 +585,11 @@ def text_equation_to_table(p, style_id):
     segs = para_segments(p, body_len)
     if not norm("".join(x for x, _ in segs)):
         return None
-    src = omml.text_to_latex(segs)
+    lines = _segment_lines(p, body_len)
+    if len(lines) > 1:                # 软回车分成几行的：一行一个式子，按等号对齐
+        src = "\\begin{aligned}" + " \\\\ ".join(_align_mark(omml.text_to_latex(x)) for x in lines) + "\\end{aligned}"
+    else:
+        src = omml.text_to_latex(segs)
     try:
         math = omml.latex_to_omath_para(src)
     except omml.LatexError:
@@ -1045,6 +1182,38 @@ def code_score(line):
     return 0
 
 
+# —— 伪代码、配置文件 ——
+_PSEUDO_FLOW = re.compile(r"^(?:\d{1,2}\s*[:：.]?\s*)?(?:for|while|if|else|elif|repeat|until|end\s?(?:for|while|if|function|procedure)?|return|"
+                          r"function|procedure)\b(?!.*[。.]$)", re.I)
+_PSEUDO_HEAD = re.compile(r"^(?:Input|Output|Require|Ensure|Initialize|输入|输出|初始化)\s*[:：]", re.I)
+_PSEUDO_STEP = re.compile(r"^\d{1,2}\s*[:：]|←|:=")
+_CONFIG_LINE = re.compile(r"^\s*(?:-\s+)?[A-Za-z_][\w.\-]*\s*:(?:\s+\S.{0,60})?$|^\s*-\s+[^\s。].{0,40}$", re.A)
+
+
+def looks_pseudo(lines):
+    """连续几行合起来像不像伪代码（输入、输出，for … do、end for、return，← 赋值）。"""
+    body = [x.strip() for x in lines if x.strip()]
+    flow = sum(1 for x in body if _PSEUDO_FLOW.match(x))
+    ends = any(re.match(r"^(?:\d{1,2}\s*[:：.]?\s*)?(?:end\b|return\b|until\b)", x, re.I) for x in body)
+    return len(body) >= 4 and flow >= 2 and ends
+
+
+def pseudo_line(line):
+    s = line.strip()
+    return len(s) <= 90 and not s.endswith("。") and bool(_PSEUDO_HEAD.match(s) or _PSEUDO_FLOW.match(s) or _PSEUDO_STEP.search(s))
+
+
+def looks_config(lines):
+    """连续几行像 YAML 配置：全是“键: 值”，并且有一行只有键、下一行往里缩进。"""
+    body = [x for x in lines if x.strip()]
+    pad = lambda s: len(s) - len(s.lstrip())
+    return len(body) >= 3 and any(a.rstrip().endswith(":") and pad(b) > pad(a) for a, b in zip(body, body[1:]))
+
+
+def config_line(line):
+    return bool(_CONFIG_LINE.match(line)) and not re.search(r"[\u3400-\u9fff]", line.split("#")[0])
+
+
 def looks_code(scores):
     """连续几行（不含空行）合起来像不像代码：像的占一半以上，并且有三行像、其中一行明显是代码，或两行明显是代码。"""
     like = sum(1 for x in scores if x)
@@ -1080,6 +1249,13 @@ def format_code_blocks(blocks, S, rep):
         for k, (p, x) in enumerate(zip(ps, indents)):
             format_code(p, k, len(ps), S, max(0, x - base))
         rep.count("程序代码：小四宋体、固定值 20 磅、左对齐，缩进照原样，不套首行缩进")
+        k = i - 1
+        while k >= 0 and blocks[k].role == "blank" and blocks[k].kind == "p":
+            k -= 1
+        if k >= 0 and blocks[k].kind == "p" and blocks[k].role == "body" and len(norm(blocks[k].text)) <= 60 and re.search(
+                r"^(?:算法|程序|代码|伪代码|清单)|[:：]$", norm(blocks[k].text)):       # “算法1 ……”“关键代码如下：”不孤零零留在页底
+            for x in blocks[k:i]:
+                set_ppr(x.el, "keepNext")
         i = j
 
 
@@ -1102,7 +1278,7 @@ def clean_runs(p, keep_rstyles=(), bold="keep"):
             rPr.remove(rf)
             if hint == "eastAsia":
                 _set_child(rPr, "rFonts", RPR_ORDER, hint="eastAsia")
-        _drop(rPr, "sz", "szCs", "color", "highlight", "shd", "spacing", "w", "kern", "fitText", "em")
+        _drop(rPr, "sz", "szCs", "color", "highlight", "shd", "spacing", "w", "kern", "fitText")
         if r.getparent().tag == W("hyperlink"):
             _drop(rPr, "u")
         if bold == "drop":
@@ -1115,9 +1291,11 @@ def clean_runs(p, keep_rstyles=(), bold="keep"):
 
 
 # 负数的负号：前面不是字母、数字、右括号（排除“2019-05”“A-1”“f(x)-1”这类连字符和减号），也不是单位、年份后的范围号
-# （“2015年-2020年”“3级-5级”），后面紧跟数字。改成减号“−”，后面加 Word 的“无宽度不间断”字符（U+200D），
-# Word 就不会在负号后面断行（“−”留在行尾、数字跑到下一行）
-NEG_NUMBER = re.compile(r"(?<![A-Za-z0-9_.)\]）}\u2212年月日时分秒岁元万亿千百%％‰级号章节页条款图表式度℃人次个天周季届-])[-\u2212](?=\d)")
+# （“2015年-2020年”“3级-5级”“3%-5%”），后面紧跟数字。改成减号“−”，后面加 Word 的“无宽度不间断”字符（U+200D），
+# Word 就不会在负号后面断行（“−”留在行尾、数字跑到下一行）。紧跟汉字的多半是标签、范围里的连字符（“方案-2”“3台-5台”），
+# 汉字是“为、到、降至”这类字样，或后面是小数、百分数、温度（“系数-0.35”“较上年-3%”）才算负号
+NEG_NUMBER = re.compile(r"(?<![A-Za-z0-9_.)\]）}\u2212%％‰℃°-])(?<![\d一二三四五六七八九十百千][年月日时分秒岁元万亿千百级号章节页条款图表式度人次个天周季届台类组])"
+                        r"(?:(?<![\u4e00-\u9fff])|(?<=[为是到至在于从与和或约达即取得比低过由及])|(?=.\d+(?:\.\d|\s*(?:[%％℃°度]|个百分点))))[-\u2212](?=\d)")
 NO_BREAK = "\u200d"
 
 
@@ -1218,12 +1396,128 @@ HEADING_NUM = re.compile(
     r"|[%s]+[、\.．]|[（(][%s\d]+[)）])[\s　]*" % (_CN, _CN, _CN))
 
 
-def renumber_headings(blocks, rep):
-    """把正文各级标题统一成 1 / 1.1 / 1.1.1（编号为普通文字，后空一格）。"""
-    c = [0, 0, 0]
-    for b in blocks:
-        if b.zone != "body" or b.role not in ("h1", "h2", "h3"):
+# 紧跟在数字后面时，数字多半是题名的一部分（“2型糖尿病”“90后”“3维重建”“1+X证书”“10-K报表”）
+_NUM_WORD = re.compile(r"[A-Za-z](?![A-Za-z])|[后型代维大次级元倍点期线号步阶座岁折流好强星轮度]")
+_NUM_IDIOM = re.compile(r"(?:[2-5]D|[2-6]G|[47]P|[4-9]S|[34]C|4R|5W|[48]K)(?![A-Za-z])(?!公司|企业|集团|银行|语言)|[345]A(?=级|景区|广告)|\d{1,2}[型岁倍]")
+
+
+def heading_numbers(items):
+    """items：[(级别, 标题原文)]。返回每个标题开头的旧编号占几个字（0 表示没有编号）。
+    “5G 时代”“3D打印”“2型糖尿病”“2.0版本”开头的数字是题名，不是编号：只写了数字、没有顿号句点的，
+    要看同级的其他标题是不是也有编号、数字和它排第几对不对得上。"""
+    ms = [None if _NUM_IDIOM.match(t.strip()) else HEADING_NUM.match(t) for _, t in items]
+
+    def sure(t, m):
+        """光看这一个标题就像是有编号的。"""
+        return m is not None and not re.match(r"\s*(?:\d+[.．])*0+(?!\d)", m.group(0)) and (
+            m.group(0)[-1:].isspace() or not m.group(0).strip().isdigit() or not _NUM_WORD.match(t[m.end():]))
+    c, out = [0, 0, 0], []
+    for k, ((lv, t), m) in enumerate(zip(items, ms)):
+        c[lv - 1] += 1
+        c[lv:] = [0] * (3 - lv)
+        num = m.group(0).strip() if m else ""
+        if not num or not re.fullmatch(r"\d{1,2}(?:[.．]\d{1,2})*", num):
+            out.append(m.end() if m else 0)         # “第一章”“一、”“1.”“1-1”：写法本身就是编号
             continue
+        others = [sure(t2, x) for j, ((l2, t2), x) in enumerate(zip(items, ms)) if l2 == lv and j != k]
+        alike = sum(others) * 2 >= len(others) if others else None     # 同级的标题多半有编号
+        rest, spaced = t[m.end():], m.group(0)[-1:].isspace()
+        want = [str(x) for x in c[:lv]]
+        got = re.split("[.．]", num)
+        exact = [str(int(x)) for x in got] == want or len(got) == 1 and int(got[0]) == c[lv - 1]
+        if "0" in [x.lstrip("0") or "0" for x in got] or not spaced and re.match(r"[+＋/\-－—]", rest):
+            ok = False
+        elif not spaced and _NUM_WORD.match(rest):
+            ok = bool(alike) and exact
+        elif len(got) > 1:
+            ok = alike is not False or exact or len(got) == 3
+        elif spaced:
+            ok = bool(alike) or exact
+        else:
+            ok = exact or bool(alike) and abs(int(got[0]) - c[lv - 1]) <= 3
+        out.append(m.end() if ok else 0)
+    return out
+
+
+def cn_int(s):
+    """“十二”→12、“3”→3；认不出返回 None。"""
+    if s.isdigit():
+        return int(s)
+    d = {x: i for i, x in enumerate("零一二三四五六七八九")}
+    m = re.fullmatch(r"([一二三四五六七八九]?)(十?)([一二三四五六七八九]?)", s)
+    if not s or not m or m.group(1) and m.group(3) and not m.group(2):
+        return None
+    return (d.get(m.group(1), 1) * 10 if m.group(2) else d.get(m.group(1), 0)) + d.get(m.group(3), 0)
+
+
+def int_cn(n):
+    d = "零一二三四五六七八九"
+    return d[n] if n < 10 else ("" if n < 20 else d[n // 10]) + "十" + (d[n % 10] if n % 10 else "")
+
+
+# “文献[3]中的图3”“《××》第2章”“Smith 等人的表1”：指的是别人的论文，不是本文的图表、章节
+_OTHERS = re.compile(r"(?:[\]］】〕》]|et\s+al\.?|等人|等(?=\s*[（(]\d{4}|的|中的)|该[文书]|[原译]著?[文书]|文献)\s*(?:[（(]\d{4}[)）])?\s*"
+                     r"(?:中|里|[文书]中|一[书文]|附录中)?\s*[的之]?\s*$", re.I)
+
+
+def others_label(text, a, z, rep):
+    """text[a:z] 是“图3”“第2章”这样的编号，前面的字样说明它指的是别人的论文：返回 True 并提示，编号不动。"""
+    if not _OTHERS.search(text[:a].replace(NO_BREAK, "")):
+        return False
+    rep.warn(f"“{norm(text[max(0, a - 12):z])}”像是指别人的论文或著作，编号没有改；如果指的是本文，请按新编号改正")
+    return True
+
+
+def _sync_chapter_refs(doc, blocks, changes, rep):
+    """标题改了编号以后，正文里的“第3章”“3.2节”跟着改。changes：[(级别, 旧编号文字, 新编号)]。"""
+    chap, sect, named = {}, {}, False
+    for lv, old, new in changes:
+        num = re.sub(r"[\s　第章节部分篇、（）()]|[.．]$", "", old)
+        if lv == 1 and re.fullmatch(r"\d+|[一二三四五六七八九十]+", num):
+            chap.setdefault(cn_int(num), set()).add(int(new))
+        elif lv > 1 and re.fullmatch(r"\d+(?:[.．\-－—–]\d+)+", num):
+            sect.setdefault(re.sub(r"[．\-－—–]", ".", num), set()).add(new)
+        elif lv > 1 and num:
+            named = True                                  # “第一节”“（二）”：各章都有，光看正文分不清指哪一个
+    chap = {k: v.copy().pop() for k, v in chap.items() if len(v) == 1 and k}
+    sect = {k: v.copy().pop() for k, v in sect.items() if len(v) == 1}
+    one = r"(?:\d{1,2}|[一二三四五六七八九十]{1,3})"
+    rx = re.compile(r"第\s*(?P<c>%s(?:\s*[、，,和与及至到~～\-—–]\s*(?:第\s*)?%s)*)\s*章|(?<![\d.])(?P<s>\d{1,2}(?:\.\d{1,2}){1,2})(?=\s*小?节)" % (one, one))
+    skip = {b.el for b in blocks if b.zone == "body" and b.role in ("h1", "h2", "h3")}
+    paras, save = _text_paras(doc, [b for b in blocks if b.role not in ("ref_item", "code")], skip)
+    n, vague = 0, []
+    for p in paras:
+        t, hits = para_text(p), []
+        for m in rx.finditer(t):
+            g = "c" if m.group("c") else "s"
+            if g == "s":
+                new = sect.get(m.group("s"), m.group("s"))
+            else:
+                def one_of(x):
+                    v = cn_int(x.group(0))
+                    w = chap.get(v, v)
+                    return x.group(0) if w == v or w is None else str(w) if x.group(0).isdigit() else int_cn(w)
+                new = re.sub(one, one_of, m.group("c"))
+            if new != m.group(g) and not others_label(t, m.start(), m.end(), rep):
+                hits.append((m.start(g), m.end(g), new))
+        for a, z, new in reversed(hits):
+            replace_span(p, a, z, new)
+            n += 1
+        if named:
+            vague += [x.group(0) for x in re.finditer(r"第[一二三四五六七八九十]{1,3}(?:节|部分)|(?:上文|前文|本章|详?见)第?[（(][一二三四五六七八九十]{1,3}[)）]", t)]
+    if n:
+        save()
+        rep.count("标题改了编号，正文里的“第N章”“N.N节”同步改了", n)
+    if vague:
+        rep.warn(f"标题编号已统一成 1 / 1.1 / 1.1.1，正文里还有按旧编号写的提法（{'、'.join(dict.fromkeys(vague[:8]))}），请改成新编号，如“1.2节”")
+
+
+def renumber_headings(doc, blocks, rep):
+    """把正文各级标题统一成 1 / 1.1 / 1.1.1（编号为普通文字，后空一格），正文里的“第3章”“3.2节”跟着改。"""
+    c, changes = [0, 0, 0], []
+    heads = [b for b in blocks if b.zone == "body" and b.role in ("h1", "h2", "h3")]
+    ends = heading_numbers([(int(b.role[1]), para_text(b.el)) for b in heads])
+    for b, end in zip(heads, ends):
         lv = int(b.role[1])
         c[lv - 1] += 1
         for k in range(lv, 3):
@@ -1232,18 +1526,20 @@ def renumber_headings(blocks, rep):
             rep.warn(f"标题“{norm(b.text)[:20]}”出现在第一个一级标题之前，编号可能不对，请检查标题层级")
         number = ".".join(str(x) for x in c[:lv])
         old = para_text(b.el)
-        m = HEADING_NUM.match(old)
-        title = old[m.end():] if m else old.lstrip()
+        title = old[end:] if end else old.lstrip()
         new = f"{number} {title.strip()}"
+        if end:
+            changes.append((lv, old[:end], number))
         had_auto = b.el.find(W("pPr") + "/" + W("numPr")) is not None
         if has_field(b.el):
             rep.warn(f"标题“{norm(old)[:20]}”含域代码，未改动编号，请手动核对")
             continue
         if new != old or had_auto:
-            strip_leading(b.el, len(old) - len(old.lstrip()) if not m else m.end())
+            strip_leading(b.el, end or len(old) - len(old.lstrip()))
             prepend_text(b.el, number + " ")
             if norm(new) != norm(old):
                 rep.renumbered.append((old.strip()[:40], new[:40]))
+    _sync_chapter_refs(doc, blocks, changes, rep)
 
 
 # ───────────────────────── 图表题 / 关键词 / 参考文献 ─────────────────────────
@@ -1429,7 +1725,7 @@ def sequential_numbers(doc, blocks, rep):
                 hits.append((x.start(1), x.end(1), (m.group(1), x.group(1))))
                 x = more.match(t, x.end())
         for a, z, key in sorted(set(hits), reverse=True):
-            if key in new:
+            if key in new and not (key[0] != "式" and others_label(t, t.rfind(key[0], 0, a), z, rep)):
                 replace_span(p, a, z, new[key])
                 n += 1
     save()
@@ -1461,6 +1757,8 @@ def _renumber_skips(doc, blocks, found, rep):
         t, hits = para_text(p), []
         for m in rx.finditer(t):
             g = m.lastindex
+            if m.group(1) and others_label(t, m.start(), m.end(), rep):
+                continue
             hits.append((m.start(g), m.end(g), m.group(1) or "式", m.group(g)))
             x = more.match(t, m.end()) if m.group(1) else None
             while x:
@@ -1565,6 +1863,8 @@ def appendix_numbers(doc, blocks, rep):
         here, hits = zone_of.get(p), []
         for m in rx.finditer(para_text(p)):
             g = m.groupdict()
+            if (g.get("app") or g["k2"]) and others_label(para_text(p), m.start(), m.end(), rep):
+                continue
             if g.get("app"):
                 a = names[g["app"]]
                 text = f"附录{a}"
@@ -1649,13 +1949,16 @@ def normalize_caption(b, rep):
         # 题注编号是域（自动编号），不改文字，只在编号域后面紧贴题名时补一个空格
         depth, seq_done = 0, False
         instr = ""
-        label = None                       # 域前面的“图 ”：去掉空格，和手打的题注一样写成“图1”
+        head = []                          # 域前面的“图 ”（Word 把“图”和空格写成两个 run）：去掉空格，和手打的题注一样写成“图1”
         for r in iter_runs(b.el):
             if r.find(W("fldChar")) is not None:
                 break
-            label = r.find(W("t")) if r.find(W("t")) is not None else label
-        if label is not None and re.search(r"[图表][\s　]+$", label.text or ""):
-            label.text = label.text.rstrip()
+            head += r.findall(W("t"))
+        if re.search(r"[图表][\s　]+$", "".join(t.text or "" for t in head)):
+            for t in reversed(head):
+                t.text = (t.text or "").rstrip()
+                if t.text:
+                    break
             rep.count("图表题的“图 1”写成“图1”")
         for r in iter_runs(b.el):
             fc = r.find(W("fldChar"))
@@ -1714,15 +2017,30 @@ def rebuild_keywords(b, english, rep):
         return
     body = old[m.end():].strip().rstrip("。.;；,，、")
     parts = [x.strip() for x in re.split(r"[;；,，、]" if not english else r"[;；,，]", body) if x.strip()]
-    if not english and len(parts) == 1:   # 中文关键词只用空格隔开的写法
-        parts = body.split()
+    if not english and len(parts) == 1:   # 中文关键词只用空格隔开的写法（“Random Forest”中间的空格不算）
+        parts = [x for x in re.split(r"(?<=[\u4e00-\u9fff])[\s　]+|[\s　]+(?=[\u4e00-\u9fff])|　+", body) if x]
+    marks = []                            # 每个字的上下标、斜体：CO₂、R² 重写后要留着
+    for r in iter_runs(p):
+        va, it = r.find(W("rPr") + "/" + W("vertAlign")), _is_on(r.find(W("rPr")), "i")
+        for c in r:
+            s = (c.text or "") if c.tag == W("t") else " " if c.tag in (W("tab"), W("br"), W("noBreakHyphen")) else ""
+            marks += [(ch, va.get(W("val")) if va is not None else None, it) for ch in s]
+    src, at, styled = "".join(x[0] for x in marks), 0, []
+    for x in parts:
+        k = src.find(x, at)
+        styled.append([(v, i) for _, v, i in marks[k:k + len(x)]] if k >= 0 else [(None, False)] * len(x))
+        at = k + len(x) if k >= 0 else at
     if english:
         cased = [title_case(x) for x in parts]
         if cased != parts:
             rep.count("英文关键词的实词首字母改成大写（规范没有规定大小写，照参考论文的写法）")
         parts = cased
     label = "Key Words:" if english else "关键词："
-    content = (", " if english else "；").join(parts)
+    sep = ", " if english else "；"
+    content = sep.join(parts)
+    looks = []
+    for k, (x, st) in enumerate(zip(parts, styled)):
+        looks += ([(None, False)] * len(sep) if k else []) + (st if len(st) == len(x) else [(None, False)] * len(x))
     for child in list(p):
         # 锚定在这段上的文本框（模板批注之类）保留，只重写文字
         if child.tag != W("pPr") and not (child.tag == W("r") and any(
@@ -1731,7 +2049,11 @@ def rebuild_keywords(b, english, rep):
     p.append(make_run(label, bold=True))
     if english:     # 标签后用制表符：悬挂缩进处就是第一个关键词的起点
         p.append(tab_run())
-    p.append(make_run(content))
+    a = 0
+    for z in range(1, len(content) + 1):
+        if z == len(content) or looks[z] != looks[a]:
+            p.append(make_run(content[a:z], vert=looks[a][0], italic=looks[a][1]))
+            a = z
     if (label + " " if english else label) + content != old:
         rep.count("英文关键词行规范化（Key Words 加粗、逗号分隔、末尾无标点）" if english
                   else "中文关键词行规范化（“关键词”加粗、分号分隔、末尾无标点）")
@@ -1749,7 +2071,7 @@ def title_case(kw):
     words = kw.split(" ")
     out = []
     for k, w in enumerate(words):
-        if w and w[0].islower() and (k == 0 or w.lower() not in _SMALL_WORDS):
+        if w and w[0].islower() and (k == 0 or w.lower() not in _SMALL_WORDS) and w == w.lower():    # iPhone、mRNA、pH 的大小写不动
             w = w[0].upper() + w[1:]
         out.append(w)
     return " ".join(out)
@@ -1777,7 +2099,8 @@ def keyword_layout(p, english):
 
 
 URL_RE = re.compile(r"https?[:：]|www\.|doi\.org", re.I)
-REF_NUM = re.compile(r"^\s*(?:[\[［【]\s*\d+\s*[\]］】]|[（(]\s*\d+\s*[)）]|\d+\s*[\.、．])[\s　]*")
+REF_NUM = re.compile(r"^\s*(?:[\[［【〔]\s*\d+\s*[\]］】〕]|[（(]\s*\d+\s*[)）]|\d{1,3}\s*[\.、．)）](?!\d)|[①-⑳]|第\s*\d{1,3}\s*条(?=[\s　:：])|"
+                     r"\d{1,3}(?=[\s　]+[A-Z\u4e00-\u9fff]))[\s　]*")
 
 
 def renumber_references(blocks, rep):
@@ -1827,8 +2150,12 @@ _WIDE_LATIN = {"%": 0.83, "@": 0.92, "&": 0.78, "m": 0.78, "w": 0.72, "M": 0.89,
 
 def text_width(s, size=10.5):
     """估算一段文字排成一行的宽度（缇，默认五号字）：汉字 1 字宽，西文按 Times New Roman 的大致字宽。"""
+    if isinstance(s, _Pic):
+        return s.w
     em = size * 20
     w = 0.0
+    if isinstance(s, _Bold):           # Times New Roman 粗体的字母比常规体宽 6% 左右，数字一样宽
+        w += sum(0.06 * text_width(ch, size) for ch in s if ch.isascii() and ch.isalpha()) + 0.17 * em * s.count("%")
     for ch in s:
         if unicodedata.east_asian_width(ch) in ("W", "F"):
             w += em
@@ -1861,18 +2188,35 @@ SLIM_MARGIN = 120   # 差一点点就能每格排成一行时用：左右边距�
 TIGHT_MARGIN = 60   # 列太多、放不下时把单元格左右边距收到各 0.05 厘米
 HEAD_MAX = 12 * 210                  # 表头不超过 12 个字时，列宽尽量够它排成一行
 _CJK_CH = "\u2e80-\u9fff\u3000-\u303f\uff00-\uffef"
-_PIECE = re.compile(rf"[{_CJK_CH}]|\s+|[^\s{_CJK_CH}]+")   # 汉字逐字可断，空格处可断，连续的西文不断开
+_PIECE = re.compile(rf"[{_CJK_CH}]|[\s\u200b]+|[^\s\u200b{_CJK_CH}]+")   # 汉字逐字可断，空格（含零宽空格）处可断，连续的西文不断开
+
+
+class _Bold(str):
+    """加粗的文字（表头）：估宽度时西文按粗体算。"""
+
+
+class _Pic(str):
+    """单元格里的图片：w 是宽度（缇），不能折行。"""
+
+
+def _pieces(text):
+    if isinstance(text, _Pic):
+        return [text]
+    return [type(text)(x) for x in _PIECE.findall(text)]
 
 
 def wrapped_lines(text, width):
     """文字在宽 width（缇）的单元格里折成几行。"""
     n, cur = 1, 0
-    for piece in _PIECE.findall(text):
+    for piece in _pieces(text):
         w = text_width(piece)
         if cur and cur + w > width and not piece.isspace():
             n, cur = n + 1, w
         else:
             cur += w
+        if w > width > 0 and not piece.isspace():      # 一个词比整格还宽：从中间断开
+            more = int((w - 1) // width)
+            n, cur = n + more, w - more * width
     return n
 
 
@@ -1890,7 +2234,7 @@ def _fit(texts, k, lo, hi):
 def _content_widths(cols, pad=CELL_PAD):
     """每列一行放得下所需的宽度，和不把数字、单词从中间断开所需的最小宽度。"""
     want = [max([text_width(t) for t in c], default=0) + pad for c in cols]
-    need = [max([text_width(p) for t in c for p in _PIECE.findall(t) if not p.isspace()], default=0) + pad for c in cols]
+    need = [max([text_width(p) for t in c for p in _pieces(t) if not p.isspace()], default=0) + pad for c in cols]
     return want, need
 
 
@@ -2042,6 +2386,15 @@ def header_rows(tbl):
     return n if n < len(rows) else 1
 
 
+def _cell_pictures(tc):
+    out = []
+    for e in tc.iter("{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}extent"):
+        pic = _Pic("▇")
+        pic.w = int(e.get("cx", 0)) / 635
+        out.append(pic)
+    return out
+
+
 def fit_columns(tbl, header, rep):
     """原稿的列宽让表头或单元格折了不必要的行时，按内容重新分配列宽（表格占满版心）。重排后行数不减少的保持原比例，
     只把略窄于版心的（如 python-docx 默认的 6 英寸）撑到版心宽，免得和别的表格宽窄不一。
@@ -2050,12 +2403,14 @@ def fit_columns(tbl, header, rep):
     if rows is None or len(width) < 2:
         return CELL_MARGIN, 10.5
     cols, heads = [[] for _ in width], [[] for _ in width]
+    texts = {tc: [_Bold(x) if ri < header else x for x in (x.replace("\u200b", "") for x in _cell_lines(tc))] + _cell_pictures(tc)
+             for ri, row in enumerate(rows) for _, _, tc in row}
     for ri, row in enumerate(rows):
         for at, span, tc in row:
             if span == 1:
-                cols[at] += _cell_lines(tc)
+                cols[at] += texts[tc]
                 if ri < header:
-                    heads[at] += _cell_lines(tc)
+                    heads[at] += texts[tc]
 
     margin, pad, size = CELL_MARGIN, CELL_PAD, 10.5
     if sum(_content_widths(cols)[0]) > TEXT_WIDTH >= sum(_content_widths(cols, SLIM_MARGIN + 40)[0]):
@@ -2073,26 +2428,36 @@ def fit_columns(tbl, header, rep):
         _insert_ordered(tbl.find(W("tblPr")), mar, TBLPR_ORDER)
         for x in list(tbl.iter(W("tcMar"))):
             x.getparent().remove(x)
-        over = sum(_content_widths(cols, pad)[1])
+        over = wide = sum(_content_widths(cols, pad)[1])
         if over > TEXT_WIDTH:            # 还放不下：表内字号缩到小五、六号（规范没有规定表内字号），不把数字从中间断开
             fits = lambda z, m: (over - pad * len(width)) * z / 10.5 + (m + 6) * len(width) <= TEXT_WIDTH
             size, m = next(((z, m) for z, m in ((9, margin), (7.5, margin), (7.5, 30)) if fits(z, m)), (7.5, 30))
             clear = fits(size, m)
+            if not clear:                # 表头“RMSE/MW”可以在斜杠后面折行，把宽度让给数字
+                for c in (c for part in (cols, heads) for c in part):
+                    c[:] = [_Bold(x.replace("/", "/\u200b")) if isinstance(x, _Bold) else x for x in c]
+                for row in rows[:header]:
+                    for at, span, tc in row:
+                        texts[tc] = [_Bold(x.replace("/", "/\u200b")) for x in texts[tc]]
+                        for t in tc.iter(W("t")):
+                            t.text = (t.text or "").replace("\u200b", "").replace("/", "/\u200b")
+                over = sum(_content_widths(cols, pad)[1])
+                clear = fits(size, m)
             for e in mar:
                 e.set(W("w"), str(m // 2))
             margin, pad = m, m + 6
             rep.warn(f"有一个 {len(width)} 列的表格（“{next((norm(x) for c in cols for x in c if norm(x)), '')[:10]}…”）列太多："
-                     f"五号字至少要 {over / 567:.1f}cm 宽，版心只有 {TEXT_WIDTH / 567:.1f}cm，表内文字缩到了{'小五号' if size == 9 else '六号'}"
+                     f"五号字至少要 {wide / 567:.1f}cm 宽，版心只有 {TEXT_WIDTH / 567:.1f}cm，表内文字缩到了{'小五号' if size == 9 else '六号'}"
                      + ("" if clear else "，仍有数字会从中间折行") + "。想保持五号，就拆成两个表、转置，或减少小数位数")
     scale = size / 10.5                  # 字缩小多少，等于同样的字排在宽出多少的地方
 
     def height(ws):
-        return sum(max([sum(wrapped_lines(t, (sum(ws[at:at + span]) - margin) / scale) for t in _cell_lines(tc))
+        return sum(max([sum(wrapped_lines(t, (sum(ws[at:at + span]) - margin) / scale) for t in texts[tc])
                         for at, span, tc in row], default=0) for row in rows)
 
     def short_wraps(ws):
         """短词（不超过 8 个字）折了行的单元格数。"""
-        return sum(1 for row in rows for at, span, tc in row for t in _cell_lines(tc)
+        return sum(1 for row in rows for at, span, tc in row for t in texts[tc]
                    if len(norm(t)) <= 8 and wrapped_lines(t, (sum(ws[at:at + span]) - margin) / scale) > 1)
     new = [int(w * scale) for w in column_widths(cols, heads, total=int(TEXT_WIDTH / scale), pad=pad / scale)]
     better = (height(new), short_wraps(new)) < (height(width), short_wraps(width)) or margin != CELL_MARGIN
@@ -2131,11 +2496,16 @@ def strip_unit_word(p):
         if nodes and nodes[-1].text.rstrip()[-1:] in ")）":
             nodes[-1].text = nodes[-1].text.rstrip()[:-1]
     return True
-CITE_RE = re.compile(r"[\[［]\d+(?:\s*[-–~,，]\s*\d+)*[\]］]")
+# 文献引用：[1]、[2,3]、[4-6]，全角括号的 ［1］【1】〔1〕，带页码的 [3, p.12]、[3: 第12页]
+_CITE_PAGE = r"\s*[,，:：]\s*(?:pp?\.\s*\d+(?:\s*[-–~～]\s*\d+)?|第\s*\d+(?:\s*[-–~～]\s*\d+)?\s*页)"
+CITE_RE = re.compile(r"[\[［【〔]\s*\d+(?:\s*[-–~～,，、]\s*\d+)*(?:%s)?\s*[\]］】〕]" % _CITE_PAGE)
 # 带逗号的方括号紧挨着这些字样时是数值区间（“取值区间[1,2]”“x∈[1,2]”“[1,2]之间”），不当文献引用
-_INTERVAL_BEFORE = re.compile(r"(区间|范围|∈|∉|取值|属于|[=＝≤≥<>＜＞])\s*(为|是|在|于|[:：])?\s*$")
+_INTERVAL_BEFORE = re.compile(r"(区间|范围|∈|∉|取值|属于|介于|位于|评分|得分|分值|打分|赋值|量表|归一化|标准化|缩放|映射|压缩|限制|控制|[=＝≤≥<>＜＞])"
+                              r"\s*(为|是|在|于|到|至|[:：])?\s*$")
+# 前面是单个字母或程序里的变量名：a[2]、A[3,5]、data_list[1] 是下标
+_INDEXED = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]|[A-Za-z]\w*_\w*|arr|array|list|data|row|col|idx|index|buf|vec|dict|args?)$", re.A)
 _INTERVAL_AFTER = re.compile(r"^\s*(区间|之间|范围)")
-_HALF_CITE = str.maketrans("［］，～", "[],~")
+_HALF_CITE = str.maketrans("［］【】〔〕，、～", "[][][],,~")
 
 
 def join_runs(p):
@@ -2168,7 +2538,7 @@ def join_runs(p):
 
 
 def _sup_cites(p):
-    """段落里已经是上角标的文献引用：[(起, 止, 序号列表)]，位置按 para_text 计。"""
+    """段落里已经是上角标的文献引用：[(起, 止, 序号列表, 页码部分)]，位置按 para_text 计。"""
     sup = ""
     for r in iter_runs(p):
         va = r.find(W("rPr") + "/" + W("vertAlign"))
@@ -2177,18 +2547,19 @@ def _sup_cites(p):
             if c.tag in (W("t"), W("tab"), W("noBreakHyphen")):
                 s = (c.text or "") if c.tag == W("t") else " "
                 sup += s if on else " " * len(s)
-    return [(m.start(), m.end(), _cite_numbers(m.group(0))) for m in CITE_RE.finditer(sup)]
+    return [(m.start(), m.end(), _cite_numbers(m.group(0)), (re.search(_CITE_PAGE + r"(?=\s*\S$)", m.group(0)) or [""])[0])
+            for m in CITE_RE.finditer(sup)]
 
 
-def _cite_text(nums):
-    """[1,2,3,5] → “[1-3,5]”。"""
+def _cite_text(nums, page=""):
+    """[1,2,3,5] → “[1-3,5]”；page 是带着的页码，如“, p.12”。"""
     nums, parts = sorted(set(nums)), []
     for n in nums:
         if parts and n == parts[-1][1] + 1:
             parts[-1][1] = n
         else:
             parts.append([n, n])
-    return "[" + ",".join(str(a) if a == b else f"{a}-{b}" if b > a + 1 else f"{a},{b}" for a, b in parts) + "]"
+    return "[" + ",".join(str(a) if a == b else f"{a}-{b}" if b > a + 1 else f"{a},{b}" for a, b in parts) + page + "]"
 
 
 def reorder_references(doc, blocks, rep):
@@ -2207,14 +2578,14 @@ def reorder_references(doc, blocks, rep):
         note_of.setdefault(p.getparent().get(W("id")), []).append(p)
     first, hits = [], []
     for p in paras:
-        seq = [(a, z, nums) for a, z, nums in _sup_cites(p)]
+        seq = _sup_cites(p)
         hits.append((p, seq))
-        order = [n for _, _, nums in seq for n in nums]
+        order = [n for x in seq for n in x[2]]
         for fr in p.iter(W("footnoteReference")):      # 脚注里的引用，算在脚注所在的段落
             for q in note_of.get(fr.get(W("id")), []):
                 got = _sup_cites(q)
                 hits.append((q, got))
-                order += [n for _, _, nums in got for n in nums]
+                order += [n for x in got for n in x[2]]
         first += [n for n in dict.fromkeys(order) if n not in first]
     first = [n for n in first if 1 <= n <= len(refs)]
     if not first or first == list(range(1, len(first) + 1)):
@@ -2224,11 +2595,26 @@ def reorder_references(doc, blocks, rep):
     order = first + [n for n in range(1, len(refs) + 1) if n not in first]
     new = {old: k for k, old in enumerate(order, 1)}
     for p, seq in hits:
-        for a, z, nums in reversed(seq):
+        for a, z, nums, page in reversed(seq):
             if all(n in new for n in nums):
-                replace_span(p, a, z, _cite_text([new[n] for n in nums]))
+                replace_span(p, a, z, _cite_text([new[n] for n in nums], page))
     if part is not None:
         part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    # 条目后面跟着的说明行随条目走；“中文文献”“英文文献”这类分组小标题，按引用先后排了就没有意义了
+    heads = [b for b in blocks if b.why == "⚠REFHEAD"]
+    for b in heads:
+        b.el.getparent().remove(b.el)
+        blocks.remove(b)
+    if heads:
+        rep.count(f"参考文献里的分组小标题（{'、'.join(norm(b.text)[:12] for b in heads[:4])}）去掉了：规范要求按引用的先后连续编号，不按语种、类型分组")
+    tail, cur = {}, None
+    for b in blocks:
+        if b.role == "ref_item":
+            cur = b.el
+        elif cur is not None and b.zone == "refs" and b.role == "other":
+            tail.setdefault(cur, []).append(b.el)
+        elif b.role != "blank":
+            cur = None
     els = [b.el for b in refs]
     slots = []
     for el in els:
@@ -2240,22 +2626,74 @@ def reorder_references(doc, blocks, rep):
         el = els[old - 1]
         replace_span(el, 0, len(f"[{old}]"), f"[{k}]")
         slots[k - 1].getparent().replace(slots[k - 1], el)
+        for x in reversed(tail.get(el, [])):
+            el.addnext(x)
         refs[k - 1].el = el
     moved = [f"[{old}]→[{k}]" for k, old in enumerate(order, 1) if k != old]
     rep.count(f"参考文献按正文首次引用的先后重新排序、编号，正文里的引用同步改了（{'、'.join(moved[:8])}{'…' if len(moved) > 8 else ''}）")
 
 
-def superscript_citations(p, rep):
-    """正文中的 [1]、[2-4] 引用标注改为上角标（规范：参考文献采用实引方式，用上角标标注）。
-    数字超出参考文献条数的（如 [0,1]）、上下文像数值区间的不改；带 vertAlign 的 run 不动
-    （build_thesis 把转义的 \\[ \\] 单独放进标了 vertAlign=baseline 的 run，用来明确写区间）。"""
-    if not CITE_RE.search(para_text(p)):
+_CITE_RANGE = re.compile(r"[\[［]\s*(\d+)\s*[\]］]\s*[-–—~～至到]\s*[\[［]\s*(\d+)\s*[\]］]")
+
+
+def _not_citations(text, count, rep):
+    """正文里写着 [n]、但不是文献引用的：数值区间、数组下标、句子里的内容序号。返回它们的起始位置；除了一眼能认出的，都提示。"""
+    out, seq = set(), []
+    for m in CITE_RE.finditer(text):
+        raw, before, after = m.group(0), text[:m.start()], text[m.end():]
+        nums = _cite_numbers(raw)
+        if not nums or min(nums) < 1 or max(nums) > count:
+            continue                                     # [0,1]、[1,100] 一看就不是文献引用
+        ctx = norm(text[max(0, m.start() - 8):m.end() + 4])
+        pair = re.fullmatch(r"[\[［]\s*(\d+)\s*[,，]\s*(\d+)\s*[\]］]", raw)
+        if raw[0] in "【〔" and re.match(r"\s*[号条]", after):
+            out.add(m.start())                           # “国发〔3〕号”
+        elif re.search(r"[,，]", raw) and (_INTERVAL_BEFORE.search(before) or _INTERVAL_AFTER.match(after)) \
+                or pair and int(pair.group(1)) < int(pair.group(2)) and re.search(r"[为是]\s*$", before):
+            out.add(m.start())
+            rep.warn(f"正文里的“{ctx}”中，{raw} 前后像数值区间，按区间处理、没有改成引用上角标；"
+                     r"若其实是文献引用，请调整上下文；内容 Markdown 里区间可以写成 \[1,2\] 明确表示")
+        elif _INDEXED.search(before) and not re.search(r"(?:算法|模型|方法|方案|系统|文献|定理|学者)\s?[A-Z]$", before):
+            out.add(m.start())
+            rep.warn(f"正文里的“{ctx}”像数组、矩阵的下标，没有当成文献引用；若其实是引用，请在 {raw} 前面加上作者或“文献”二字")
+        elif len(nums) == 1:
+            first = not before.strip() or re.search(r"[:：]\s*$", before)
+            if nums[0] == 1 and first or seq and nums[0] == seq[-1][1] + 1 and re.search(r"[；;，,。]\s*$", before):
+                if re.match(r"\s*[^\s，。、；：,.;:)）\]]", after):
+                    seq.append((m.start(), nums[0]))
+    if len(seq) > 1:                                     # “：[1]提出……；[2]设计……”
+        out |= {a for a, _ in seq}
+        rep.warn(f"正文里“{norm(text[seq[0][0]:seq[0][0] + 12])}…”用 [1][2] 当内容序号，没有当成文献引用。规范要求避免这种写法，"
+                 "以免与参考文献序号混淆，可改用 1）、（1）等")
+    return out
+
+
+def superscript_citations(p, rep, cell_head=None):
+    """正文、图表题、表格、脚注里的 [1]、[2-4] 引用标注改为上角标（规范：参考文献采用实引方式，用上角标标注）。
+    数字超出参考文献条数的（如 [0,1]）、像数值区间、下标、内容序号的不改；带 vertAlign 的 run 不动
+    （build_thesis 把转义的 \\[ \\] 单独放进标了 vertAlign=baseline 的 run，用来明确写区间）。
+    cell_head：表格单元格所在列的表头；整格只有一个 [n] 时，表头是“文献”“来源”之类才算引用。"""
+    if not CITE_RE.search(para_text(p)) or not rep.ref_count:
         return
     join_runs(p)
-    for a, _, _ in reversed(_sup_cites(p)):          # 本来就是上角标的，也不让它单独挤到下一行行首
+    if cell_head is not None and re.fullmatch(r"(?:%s[\s、，,]*)+" % CITE_RE.pattern, para_text(p).strip()) \
+            and not re.search(r"文献|来源|出处|引用|作者|参考|依据", cell_head):
+        return
+    for m in reversed(list(_CITE_RANGE.finditer(para_text(p)))):
+        a, z = int(m.group(1)), int(m.group(2))
+        if 1 <= a < z <= rep.ref_count:                  # “[1]-[3]”：合成一个，重排序号时才能整体换
+            replace_span(p, m.start(), m.end(), f"[{a}-{z}]")
+            rep.count("“[1]-[3]”合并写成“[1-3]”")
+    for a, _, _, _ in reversed(_sup_cites(p)):       # 本来就是上角标的，也不让它单独挤到下一行行首
         if a and para_text(p)[a - 1] not in "\u200d\u2060 \t":
             replace_span(p, a, a, "\u200d")
-    lead = re.match(r"^[\s　]*[\[［]\d+[\]］](?=[\s　]*[^\s　，。、；：,.;:)）])", para_text(p))     # 段首的“[1] 数据清洗”是内容序号
+    whole = para_text(p)
+    lead = re.match(r"^[\s　]*[\[［【〔]\d+[\]］】〕](?=[\s　]*[^\s　，。、；：，.;:)）])", whole)     # 段首的“[1] 数据清洗”是内容序号
+    skip = _not_citations(whole, rep.ref_count, rep)
+    off, starts = 0, {}
+    for r in iter_runs(p):
+        starts[r] = off
+        off += sum(len(c.text or "") if c.tag == W("t") else 1 for c in r if c.tag in (W("t"), W("tab"), W("noBreakHyphen")))
     for r in list(iter_runs(p)):
         ts = r.findall(W("t"))
         if len(ts) != 1 or len(r) > 2 or r.find(W("rPr") + "/" + W("vertAlign")) is not None:
@@ -2263,16 +2701,10 @@ def superscript_citations(p, rep):
         text = ts[0].text or ""
         pieces, pos = [], 0
         for m in CITE_RE.finditer(text):
-            nums = [int(x) for x in re.findall(r"\d+", m.group(0))]
-            if not all(1 <= x <= rep.ref_count for x in nums):
+            at = starts[r] + m.start()
+            if not all(1 <= x <= rep.ref_count for x in _cite_numbers(m.group(0))) or at in skip:
                 continue  # 像区间 [0,1] 这种不是文献引用
-            if lead and not text[:m.start()].strip(" 　") and r is next(iter_runs(p), None):
-                continue
-            if re.search(r"[,，]", m.group(0)) and (_INTERVAL_BEFORE.search(text[:m.start()])
-                                                    or _INTERVAL_AFTER.match(text[m.end():])):
-                ctx = norm(text[max(0, m.start() - 8):m.end() + 4])
-                rep.warn(f"正文里的“{ctx}”中，{m.group(0)} 前后像数值区间，按区间处理、没有改成引用上角标；"
-                         r"若其实是文献引用，请调整上下文；内容 Markdown 里区间可以写成 \[1,2\] 明确表示")
+            if lead and at < lead.end():
                 continue
             before = text[pos:m.start()]
             if not (before or text[:m.start()]).endswith(("\u200d", "\u2060")):
@@ -2309,11 +2741,30 @@ def superscript_citations(p, rep):
         r.getparent().remove(r)
 
 
+def superscript_elsewhere(doc, blocks, rep):
+    """正文段落以外的引用：表格单元格、脚注。"""
+    for b in blocks:
+        if b.kind != "tbl" or b.zone not in ("body", "appendix") or is_equation_table(b.el) or _is_code_table(b.el):
+            continue
+        rows = b.el.findall(W("tr"))
+        heads = [norm("".join(t.text or "" for t in tc.iter(W("t")))) for tc in rows[0].findall(W("tc"))] if rows else []
+        for tr in rows:
+            for k, tc in enumerate(tr.findall(W("tc"))):
+                for p in tc.iter(W("p")):
+                    superscript_citations(p, rep, cell_head=heads[k] if k < len(heads) else "")
+    part, root, notes = _footnote_paras(doc)
+    if any(CITE_RE.search(para_text(p)) for p in notes):
+        for p in notes:
+            superscript_citations(p, rep)
+        part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
 # ───────────────────────── 变量斜体 ─────────────────────────
 # 规范：代表变量的英文字母用斜体，其他用正体。只改有把握的孤立单个字母：公式里用到它、后面跟着等号或不等号、
 # 或是“p 值”“t 检验”这类写法。其余像变量的由自检列在“提醒”里，请人看。微分号 d、自然底数 e 规定用正体，不改。
 
-_VAR_NEAR = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./\\'’&@#*%^")
+_VAR_NEAR = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./\\'’&@#*%^") | {
+    chr(c) for c in range(0xC0, 0x250) if c not in (0xD7, 0xF7)}      # Müller、Lægreid 里的字母
 _VAR_OP = re.compile(r"^\s?[=＝<>＜＞≤≥≈≠∈∉]")
 _VAR_STAT = re.compile(r"^\s?(?:值|检验|统计量|统计值)")
 _VAR_LIST_AFTER = re.compile(r"^(?:\s?(?:[、和与及或]|以及)\s?[A-Z](?![A-Za-z]))+")
@@ -2335,6 +2786,9 @@ def _formula_letters(blocks):
     for b in blocks:
         for r in b.el.iter(qn("m:r")):
             rPr = r.find(qn("m:rPr"))
+            if rPr is not None and rPr.find(qn("m:nor")) is not None and _is_on(r.find(W("rPr")), "i"):
+                for w in re.findall(r"(?<![A-Za-z])[a-z]{2}(?![A-Za-z])", "".join(t.text or "" for t in r.findall(qn("m:t")))):
+                    out |= set(w)              # ax + b、下标 it：两个变量连着写
             if rPr is not None and (rPr.find(qn("m:nor")) is not None and not _is_on(r.find(W("rPr")), "i") or any(
                     x.get(qn("m:val")) == "p" for x in rPr.findall(qn("m:sty")))):
                 continue
@@ -2358,7 +2812,7 @@ def _abbreviations(tokens, near, singles):
     return out
 
 
-_INDEX = re.compile(r"(?:[ijktnmscprqhgl]{1,3}|[ijkt](?:[,，]\s?[ijkt]){1,2})?(?:[-−+]?\d)?")
+_INDEX = re.compile(r"(?:[ijktnmscprqhgl]{1,3}(?:[,，]\s?[ijktnmscprqhgl]{1,3}){0,2})?(?:[-−+]?\d)?")
 
 
 def _indexed_names(om):
@@ -2437,9 +2891,54 @@ def _is_on(rPr, tag):
     return e is not None and e.get(W("val")) not in ("0", "false")
 
 
-def _italic_in_para(p, letters):
-    """把段落里写成正体的变量改成斜体，返回改了的字母列表。"""
-    chars, sup = [], set()          # (字符, w:t, 在 w:t 里的位置)；改不了的位置 w:t 为 None；上角标所在的下标
+_CLASS_NOT = re.compile(r"(?:矩阵|向量|变量|系数|参数|集合|常数|事件|函数|算子|分量|其中|分别|以及|假设|指标)$")
+
+
+def _class_prefixes(blocks):
+    """“风电场 A、风电场 B”：同一个名词后面跟着 A 和别的大写字母，字母是类别名，不是变量。返回这些名词的末两个字。"""
+    seen = {}
+    for b in blocks:
+        if b.zone in ("body", "appendix"):
+            for p in [b.el] if b.kind == "p" else b.el.iter(W("p")):
+                for m in re.finditer(r"([一-鿿]{2})\s?((?:[A-Z]\s?(?:[、和与及或/]|以及)\s?)*[A-Z])(?![A-Za-z0-9_=])", para_text(p)):
+                    seen.setdefault(m.group(1), set()).update(re.findall(r"[A-Z]", m.group(2)))
+    return {k for k, v in seen.items() if "A" in v and len(v) > 1 and not _CLASS_NOT.search(k)}
+
+
+def _class_cells(tbl):
+    """表格里整格只有一个字母、却不是变量的格子：一列（行）里是 A、B、C 这样的类别名，或在“单位”那一列。"""
+    rows = [tr.findall(W("tc")) for tr in tbl.findall(W("tr"))]
+    text = lambda tc: norm("".join(t.text or "" for t in tc.iter(W("t"))))
+    out = set()
+    lines = [[r[k] for r in rows if k < len(r)] for k in range(max(map(len, rows), default=0))] + rows
+    for line in lines:
+        if not line:
+            continue
+        ones = [tc for tc in line if re.fullmatch(r"[A-Za-z]", text(tc))]
+        if re.search(r"单位$", text(line[0])) or {"A", "B"} <= {text(tc) for tc in ones} and not re.search(
+                r"符号|变量|参数|记号", text(line[0])):
+            out |= set(ones)
+    return out
+
+
+def _symbol_cells(tbl):
+    """“符号”“变量”那一列里整格只有一个字母的格子：是变量。"""
+    rows = [tr.findall(W("tc")) for tr in tbl.findall(W("tr"))]
+    text = lambda tc: norm("".join(t.text or "" for t in tc.iter(W("t"))))
+    if not rows:
+        return set()
+    at = [k for k, tc in enumerate(rows[0]) if re.fullmatch(r"(?:数学|变量|参数)?(?:符号|记号)|变量|参数", text(tc))]
+    return {r[k] for r in rows[1:] for k in at if k < len(r) and re.fullmatch(r"[A-Za-z]", text(r[k]))}
+
+
+_VAR_DEF_BEFORE = re.compile(r"(?:记为|记作|设为|设|令|取|表示为|当)\s?$")
+_VAR_DEF_AFTER = re.compile(r"^\s?(?:表示|代表|为(?!了|什么|何))")
+
+
+def _italic_in_para(p, letters, classes=(), after_eq=False):
+    """把段落里写成正体的变量改成斜体，返回改了的字母列表。classes：后面跟类别名的名词（见 _class_prefixes）；
+    after_eq：紧跟在公式后面，“其中，A 为……”说的是公式里的量（别处的“A 为优秀，B 为良好”是等级）。"""
+    chars, sup, low = [], set(), set()  # (字符, w:t, 在 w:t 里的位置)；改不了的位置 w:t 为 None；上、下角标所在的位置
     for r in _walk_runs(p):
         if r.tag != W("r"):
             chars.append(("∎", None, 0))
@@ -2450,17 +2949,28 @@ def _italic_in_para(p, letters):
         va = rPr.find(W("vertAlign")) if rPr is not None else None
         for c in r:
             if c.tag == W("t"):
-                if va is not None and va.get(W("val")) == "superscript":
-                    sup.update(range(len(chars), len(chars) + len(c.text or "")))
+                if va is not None and va.get(W("val")) in ("superscript", "subscript"):
+                    (sup if va.get(W("val")) == "superscript" else low).update(range(len(chars), len(chars) + len(c.text or "")))
                 chars += [(ch, None if fixed else c, k) for k, ch in enumerate(c.text or "")]
             elif c.tag != W("rPr"):
                 chars.append(("-" if c.tag == W("noBreakHyphen") else " " if c.tag in (W("tab"), W("br")) else "∎", None, 0))
     s = "".join(ch for ch, _, _ in chars)
     hits, found = {}, []            # w:t → 要改的位置；改了的字母
     for k, (ch, t, at) in enumerate(chars):
-        if t is None or not re.match(r"[A-Za-z]", ch) or ch in "de":
+        if t is None or not re.match(r"[A-Za-z]", ch):
             continue
         before, after = s[:k], s[k + 1:]
+        if k + 1 in low and not re.search(r"[A-Za-z0-9_\-./]$", before):     # 带下标的单个字母：P_r、x_min、s_1
+            z = next((x for x in range(k + 1, len(s) + 1) if x not in low), len(s))
+            if ch.islower() and ch != "p" or ch in letters or re.fullmatch(r"[a-z]{1,4}", s[k + 1:z]):   # pH、H₂O 之类不算
+                if not re.match(r"[A-Za-z]", s[z:z + 1]):
+                    hits.setdefault(t, []).append(at)
+                    found.append(ch)
+            continue
+        if ch == "e" or ch == "d" and not _VAR_OP.match(after):
+            continue                # 自然底数 e、微分号 d 用正体；“d = 5”是变量
+        if re.search(r"[A-Za-zΩ℃][·⋅•*/]$", before):
+            continue                # 单位：kW·h
         if ch == "R" and not re.search(r"[A-Za-z0-9]$", before) and (after[:1] == "²" or after[:1] == "2" and k + 1 in sup):
             hits.setdefault(t, []).append(at)       # 拟合优度 R²
             found.append(ch)
@@ -2468,10 +2978,13 @@ def _italic_in_para(p, letters):
         if before[-1:] in _VAR_NEAR or after[:1] in _VAR_NEAR or after.startswith("++") \
                 or re.search(r"\d\s?$|[A-Za-z]{2,}\s$", before) or re.match(r"^\s[A-Za-z]{2,}|^\s?[)）]", after):
             continue                # 缩写、单位（5 s）、英文短语、序号 a）
-        named = _NAME_AFTER.match(_VAR_LIST_AFTER.sub("", after)) or _NAME_BEFORE.search(_VAR_LIST_BEFORE.sub("", before))
+        named = _NAME_AFTER.match(_VAR_LIST_AFTER.sub("", after)) or _NAME_BEFORE.search(_VAR_LIST_BEFORE.sub("", before)) \
+            or _VAR_LIST_BEFORE.sub("", before).rstrip()[-2:] in classes
         if ch.islower() or re.search(r"第\s?$", before):      # “第 k 类”“样本 x”：代号一般用大写，小写的是下标、变量
             named = re.match(r"^\s?(?:型|射线)", after)
-        if _VAR_OP.match(after) or ch in "pPtTFrRzZ" and _VAR_STAT.match(after) or ch in letters and not named:
+        told = (after_eq or "式中" in s[:k]) and _VAR_DEF_AFTER.match(after) \
+            or _VAR_DEF_BEFORE.search(before) and re.match(r"^\s?(?:[，,。；;]|$|[较越]|为|表示|取)", after)      # “其中，A 为面积”“维度记为 H”
+        if _VAR_OP.match(after) or ch in "pPtTFrRzZ" and _VAR_STAT.match(after) or (ch in letters or told) and not named:
             hits.setdefault(t, []).append(at)
             found.append(ch)
     for t, ats in hits.items():
@@ -2508,16 +3021,86 @@ def _italic_in_para(p, letters):
     return found
 
 
+_SCRIPT = r"(?:\{[^{}]{1,12}\}|(?!(?:id|no|to|is|db)\b)[A-Za-z0-9+*]{1,2}(?![A-Za-z0-9])|(?:min|max|avg|mean|std|in|out|total|real|true|pred|rated|train|test|val|param|model)(?![A-Za-z0-9]))"
+_PLAIN_SCRIPT = re.compile(rf"(?<![A-Za-z0-9_\\/.\-^])(?P<v>[A-Za-z\u03b1-\u03c9\u0391-\u03a9])(?P<s>(?:[_^]{_SCRIPT}){{1,2}})(?![_^(\[]|\.[A-Za-z])")
+
+
+def plain_scripts(paras, letters, rep):
+    """正文、表格里写成 x_t、h_{t-1}、R^d 的变量：换成真正的上下标（公式里用到的字母、希腊字母，或写了花括号的）。"""
+    n = 0
+    for p in paras:
+        for r in list(iter_runs(p)):
+            rPr = r.find(W("rPr"))
+            if rPr is not None and (rPr.find(W("vertAlign")) is not None or MONO_FONTS.search(latin_fonts(rPr.find(W("rFonts"))))) \
+                    or r.getparent().tag == W("hyperlink"):
+                continue
+            for t in r.findall(W("t")):
+                text, pos, parts = t.text or "", 0, []
+                for m in _PLAIN_SCRIPT.finditer(text):
+                    v = m.group("v")
+                    if not (v in letters or not v.isascii() or re.search(r"[{^]", m.group("s"))
+                            or re.fullmatch(_INDEX, m.group("s")[1:])):
+                        continue
+                    parts += [(text[pos:m.start()], None, False), (v, None, True)]
+                    for mark, s in re.findall(rf"([_^])({_SCRIPT})", m.group("s")):
+                        s = re.sub(r"(?<![A-Za-z0-9])-|(?<=[a-z])-(?=\d)", "−", s.strip("{}"))
+                        s = re.sub(r"−(?=\d)", "−\u200d", s)              # 和别处的负号一样，不在后面断行
+                        index = re.fullmatch(_INDEX, s.replace("\u200d", "")) and s != "T"          # 下标里的 i、t 是变量，用斜体；数字、min 之类用正体
+                        parts += [(x, "subscript" if mark == "_" else "superscript", bool(index) and x.isalpha())
+                                  for x in re.findall(r"[A-Za-z]+|[^A-Za-z]+", s)]
+                    pos = m.end()
+                    n += 1
+                if not parts:
+                    continue
+                parts.append((text[pos:], None, False))
+                anchor, tail = r, list(t.itersiblings())
+                for s, va, ital in [x for x in parts if x[0]] + ([(None, None, False)] if tail else []):
+                    nr = OxmlElement("w:r")
+                    if rPr is not None:
+                        nr.append(copy.deepcopy(rPr))
+                    if va or ital:
+                        if nr.find(W("rPr")) is None:
+                            nr.insert(0, OxmlElement("w:rPr"))
+                        if ital:
+                            _set_child(nr.find(W("rPr")), "i", RPR_ORDER)
+                        if va:
+                            _set_child(nr.find(W("rPr")), "vertAlign", RPR_ORDER, val=va)
+                    if s is None:
+                        for c in tail:
+                            nr.append(c)
+                    else:
+                        nt = OxmlElement("w:t")
+                        nt.text = s
+                        nt.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                        nr.append(nt)
+                    anchor.addnext(nr)
+                    anchor = nr
+                r.remove(t)
+                if all(c.tag == W("rPr") for c in r):
+                    r.getparent().remove(r)
+                break
+    if n:
+        rep.count("正文、表格里写成 x_t、h_{t-1} 的变量换成真正的上下标", n)
+
+
 def italic_variables(blocks, rep):
-    letters, done = _formula_letters(blocks), []
+    plain_scripts([p for b in blocks if b.zone in ("body", "appendix") and (
+        b.kind == "p" and b.role in ("body", "tbl_note") or b.kind == "tbl" and b.role != "eq_tbl" and not is_equation_table(b.el))
+        for p in ([b.el] if b.kind == "p" else b.el.iter(W("p")))], _formula_letters(blocks), rep)
+    letters, classes, done = _formula_letters(blocks), _class_prefixes(blocks), []
+    prev = None
     for b in blocks:
+        after_eq = prev is not None and (prev.role in ("equation", "eq_tbl") or prev.kind == "tbl" and is_equation_table(prev.el))
+        prev = b if b.role != "blank" else prev
         if b.zone not in ("body", "appendix"):
             continue
         if b.kind == "p" and b.role in ("body", "tbl_note"):
-            done += _italic_in_para(b.el, letters)
+            done += _italic_in_para(b.el, letters, classes, after_eq)
         elif b.kind == "tbl" and b.role != "eq_tbl" and not is_equation_table(b.el) and not is_figure_block(b.el):
-            for p in (p for tc in b.el.iter(W("tc")) for p in tc.findall(W("p"))):
-                done += _italic_in_para(p, letters)
+            skip, sym = _class_cells(b.el), _symbol_cells(b.el)
+            for tc in (tc for tc in b.el.iter(W("tc")) if tc not in skip):
+                for p in tc.findall(W("p")):
+                    done += _italic_in_para(p, letters | set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcfghijklmnopqrstuvwxyz") if tc in sym else letters, classes)
     if done:
         rep.count(f"写成正体的变量改成斜体：{'、'.join(sorted(set(done), key=lambda x: (x.lower(), x)))}"
                   "（规范：代表变量的英文字母用斜体。只改了公式里用到的、后面跟着等号或不等号的字母和“p 值”“t 检验”这类写法，"
@@ -2590,6 +3173,16 @@ def _scale_extent(ext, f):
 
 
 MAX_FIG_H = PAGE["h"] - PAGE["top"] - PAGE["bottom"] - 3 * 400      # 版心高减去图题和上下空行
+
+
+def set_run_font(r, size):
+    """中文宋体、西文 Times New Roman，字号 size 磅。"""
+    if r.find(W("rPr")) is None:
+        r.insert(0, OxmlElement("w:rPr"))
+    rPr = r.find(W("rPr"))
+    _set_child(rPr, "rFonts", RPR_ORDER, ascii="Times New Roman", hAnsi="Times New Roman", eastAsia="宋体", cs="Times New Roman")
+    for tag in ("sz", "szCs"):
+        _set_child(rPr, tag, RPR_ORDER, val=str(int(size * 2)))
 
 
 def inline_pictures(p, rep):
@@ -2679,6 +3272,19 @@ def bold_math(p):
         sty.set(qn("m:val"), "b" if sty.get(qn("m:val")) in ("p", "b") else "bi")
 
 
+SHORT_TABLE = 16        # 行数不超过它的表整表不跨页（约半页高；更高的整张挪到下一页，会在上一页留下大片空白）
+
+
+def _data_table_with_pictures(tbl):
+    """有的格子里放了图片的数据表（“损失曲线”一列是缩略图）：第一行每格都是文字表头，下面的格子多半也是文字。"""
+    rows = [tr.findall(W("tc")) for tr in tbl.findall(W("tr"))]
+    text = lambda tc: norm("".join(t.text or "" for t in tc.iter(W("t"), qn("m:t"))))
+    if len(rows) < 3 or len(rows[0]) < 2 or any(not text(tc) or len(text(tc)) > 20 or has_image(tc) for tc in rows[0]):
+        return False
+    rest = [tc for tr in rows[1:] for tc in tr]
+    return sum(1 for tc in rest if has_image(tc)) * 2 < len(rest) and sum(1 for tc in rest if text(tc)) * 2 >= len(rest)
+
+
 def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
     """三线表：上下线 1.5 磅，表头下线 0.25 磅，无竖线；表内文字五号。
     note_follows：表下紧跟表注时，末行设“与下段同页”，表注不会单独落到下一页（规范：表注附注于表下）。"""
@@ -2688,7 +3294,7 @@ def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
             rep.warn("有公式是图片（新版 Word 另存为 .doc 时会这样）：建议在 Word 里换成公式（插入 → 公式）；"
                      "从 .doc 转来的，用 word_tools.py to-docx 重新转换可以还原成可编辑的公式")
         return
-    if tbl.find(".//" + W("drawing")) is not None or tbl.find(".//" + W("pict")) is not None:
+    if (tbl.find(".//" + W("drawing")) is not None or tbl.find(".//" + W("pict")) is not None) and not _data_table_with_pictures(tbl):
         rep.warn("有表格里含图片（可能是排版用的表格），未改成三线表，请人工确认")
         return
     fit_table_width(tbl, rep)
@@ -2724,7 +3330,7 @@ def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
     wraps = {}                # 单元格 → 一行放不放得下；一列里有放不下的，整列都算，免得同一列有的靠左有的居中
     if grid_rows is not None:
         cells = [(at, span, tc) for row in grid_rows[header:] for at, span, tc in row]
-        long = {tc: any(text_width(t, size) > sum(col_w[at:at + span]) - margin for t in _cell_lines(tc))
+        long = {tc: any(len(_pieces(t.strip())) > 1 and text_width(t, size) > sum(col_w[at:at + span]) - margin for t in _cell_lines(tc))
                 for at, span, tc in cells}
         long_cols = {at for at, span, tc in cells if span == 1 and long[tc]}
         wraps = {tc: at in long_cols if span == 1 else long[tc] for at, span, tc in cells}
@@ -2754,12 +3360,14 @@ def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
             long_text = wraps[tc] if tc in wraps else len(norm("".join(t.text or "" for t in tc.iter(W("t"))))) > 20
             for p in tc.findall(W("p")):
                 reset_ppr(p, S["tbl_text"], keep=() if ri < header else ("jc",))
-                if ri < len(rows) - 1 and len(rows) <= 25:   # 短表整表不跨页（长表允许跨页）
+                if ri < len(rows) - 1 and (len(rows) <= SHORT_TABLE or ri <= header):   # 短表整表不跨页；长表允许跨页，但表头至少带两行数据
                     set_ppr(p, "keepNext")
                 if ri == len(rows) - 1 and note_follows:
                     set_ppr(p, "keepNext")
-                if ri >= header and long_text and p.find(W("pPr") + "/" + W("jc")) is None:
-                    # 有一行放不下的单元格时整列左对齐：两端对齐遇到西文单词换行时会把汉字间距拉得很开
+                jc = p.find(W("pPr") + "/" + W("jc"))
+                if ri >= header and long_text and (jc is None or jc.get(W("val")) == "center"):
+                    # 有一行放不下的单元格时整列左对齐（居中的几行字参差不齐；Word 存盘时也会把和样式相同的“居中”去掉，
+                    # 分不出是不是作者设的）
                     set_ppr(p, "jc", val="left")
                 clean_runs(p, keep_rstyles)
                 for r in iter_runs(p) if size != 10.5 else ():
@@ -2767,7 +3375,7 @@ def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
                         r.insert(0, OxmlElement("w:rPr"))
                     for tag in ("sz", "szCs"):
                         _set_child(r.find(W("rPr")), tag, RPR_ORDER, val=str(int(size * 2)))
-                if has_tall_math(p):      # 固定行距会把分式之类裁掉；上下各留 3 磅，免得分母、下限贴着框线和邻行
+                if has_tall_math(p) or has_image(p):      # 固定行距会把分式之类裁掉；上下各留 3 磅，免得分母、下限贴着框线和邻行
                     set_ppr(p, "spacing", before=60, after=60, line=400, lineRule="atLeast")
                 if ri < header and len(rows) > header:   # 表头加粗
                     for r in iter_runs(p):
@@ -2843,7 +3451,7 @@ GAP_AFTER = {"fig_tbl": 1, "decl_title": 2, "zh_title": 1, "zh_subtitle": 1, "zh
              "en_abs_heading": 1, "toc_heading": 0, "toc_field": 0, "h1": 0, "h2": 0, "h3": 0,
              "fig_caption": 1, "tbl": 1, "tbl_note": 1, "ref_heading": 1, "appendix_heading": 0,
              "appendix_title": 1, "ack_heading": 1}
-GAP_ZERO = {("decl_title", "decl_title"), ("zh_title", "zh_subtitle"), ("figure", "fig_caption"),
+GAP_ZERO = {("decl_title", "decl_title"), ("zh_title", "zh_subtitle"), ("figure", "fig_caption"), ("fig_tbl", "fig_caption"),
             ("tbl_caption", "tbl"), ("tbl_caption", "tbl_unit"), ("tbl_unit", "tbl"), ("tbl", "tbl_note"),
             ("tbl_note", "tbl_note")}
 
@@ -2904,7 +3512,8 @@ def split_soft_returns(blocks, rep):
             before, after = before.strip(" \u3000"), after.split("\n")[0].strip(" \u3000")
             if not before or not after:                 # 多按的软回车
                 r.remove(br)
-            elif _SENT_END.search(before) or before.endswith(".") and b.zone == "en_abs" or _ITEM_START.match(after):
+            elif _SENT_END.search(before) or before.endswith(".") and b.zone == "en_abs" or _ITEM_START.match(after) \
+                    or len(norm(before)) < 20 and (len(norm(after)) < 20 or re.search(r"[，,、—]$", before)):      # 诗句、短行
                 p2 = OxmlElement("w:p")
                 pPr = p.find(W("pPr"))
                 if pPr is not None:
@@ -3384,9 +3993,9 @@ class Report:
 
 
 def _cite_numbers(s):
-    """[2,3] [4-6] 里的各个序号，按写的先后。"""
+    """[2,3] [4-6] 里的各个序号，按写的先后（不含页码）。"""
     out = []
-    for part in re.split(r"\s*[,，、]\s*", s.strip("[]［］ ")):
+    for part in re.split(r"\s*[,，、]\s*", re.sub(_CITE_PAGE + r"(?=\s*\S$)", "", s.strip()).strip("[]［］【】〔〕 ")):
         rng = re.fullmatch(r"(\d+)\s*[-–~～]\s*(\d+)", part)
         if rng and int(rng.group(1)) <= int(rng.group(2)) <= int(rng.group(1)) + 100:
             out += range(int(rng.group(1)), int(rng.group(2)) + 1)
@@ -3429,21 +4038,20 @@ def reference_checks(blocks, rep):
         rep.warn(f"外文参考文献 {listed(punct)} 里有中文标点，规范要求英文文献用英文半角标点，标点后空一格")
 
 
-def citation_checks(blocks, rep):
+def citation_checks(doc, blocks, rep):
     """规范：参考文献按正文中出现的先后顺序连续编号。看上角标引用里各序号第一次出现的先后，
     以及像引用、却超出参考文献条数的 [n]（没改成上角标，留在正文里）。只提示不改。"""
     if not rep.ref_count:
         return
-    first, over = [], []
-    for b in blocks:
-        if b.kind != "p" or b.zone not in ("body", "appendix") or b.role not in ("body", "tbl_note"):
-            continue
-        sup = "".join(
-            "".join(t.text or "" for t in r.findall(W("t"))) if (va := r.find(W("rPr") + "/" + W("vertAlign"))) is not None
-            and va.get(W("val")) == "superscript" else " " for r in iter_runs(b.el))
-        for m in CITE_RE.finditer(sup):
-            first += [k for k in _cite_numbers(m.group(0)) if k not in first]
-        text = para_text(b.el)
+    first, over, note_of = [], [], {}
+    for p in _footnote_paras(doc)[2]:
+        note_of.setdefault(p.getparent().get(W("id")), []).append(p)
+    for p in [p for b in blocks if b.zone in ("body", "appendix") and b.kind in ("p", "tbl") and b.role != "code"
+              for p in ([b.el] if b.kind == "p" else b.el.iter(W("p")))]:
+        for q in [p] + [q for fr in p.iter(W("footnoteReference")) for q in note_of.get(fr.get(W("id")), [])]:
+            for x in _sup_cites(q):
+                first += [k for k in x[2] if k not in first]
+        text = para_text(p)
         for m in CITE_RE.finditer(text):
             nums = _cite_numbers(m.group(0))
             if nums and min(nums) >= 1 and rep.ref_count < max(nums) <= rep.ref_count + 50 \
@@ -3464,7 +4072,7 @@ def citation_checks(blocks, rep):
                  "（规范：参考文献采用实引方式）")
 
 
-def content_checks(blocks, rep):
+def content_checks(doc, blocks, rep):
     """规范里对内容本身的要求（字数、数量），只提示不修改。"""
     def chars(pred):
         return sum(len(norm(b.text)) for b in blocks if b.kind == "p" and pred(b))
@@ -3541,12 +4149,12 @@ def content_checks(blocks, rep):
                 rep.warn(f"正文里{kind}的编号依次是 {'、'.join(map(str, nums[:12]))}{'…' if len(nums) > 12 else ''}，"
                          f"规范要求按出现先后连续编号（{kind}1、{kind}2…）。改编号要同步改正文里的引用，未自动处理")
     if any(b.role == "equation" and "\t" not in para_text(b.el) for b in blocks):
-        rep.warn("有公式只做了居中（没认出行末编号）：编号（1）（2）…应靠右，请人工核对")
+        rep.warn("有公式只做了居中（没认出行末编号）" + _unnumbered_where(blocks) + "：编号（1）（2）…应靠右，请人工核对")
     unnumbered = sum(1 for b in blocks if b.kind == "tbl" and is_equation_table(b.el)
                      and not norm("".join(t.text or "" for t in b.el.iter(W("t")))))
     if unnumbered:
         rep.warn(f"有 {unnumbered} 个公式没有编号。规范要求公式按全文顺序编号（1）（2）…，请补上")
-    citation_checks(blocks, rep)
+    citation_checks(doc, blocks, rep)
     for i, b in enumerate(blocks):
         if b.role == "appendix_heading":
             nxt = next((x for x in blocks[i + 1:] if x.role != "blank"), None)
@@ -3577,7 +4185,7 @@ def structure_warnings(doc, blocks, rep):
         rep.warn("文档里有未处理的修订痕迹（用了 --keep-revisions），请先在 Word 中“审阅 → 接受/拒绝所有修订”再定稿")
     import prepare
     boxes = sum(len(prepare.standalone_textbox_runs(b.el)) for b in blocks
-                if b.kind == "p" and b.zone not in ("cover", "decl"))
+                if b.kind == "p" and b.zone not in ("cover", "decl") and b.role != "figure")
     if boxes:
         rep.warn(f"正文部分还有 {boxes} 个浮动文本框，格式未改动，请确认")
     for rel in doc.part.rels.values():
@@ -3717,6 +4325,39 @@ def freeze_originals(doc, blocks):
                 freeze_p(p)
 
 
+def _note_refs(blocks):
+    """正文里引用脚注序号的域（NOTEREF）：序号 ① 按中文用宋体。返回个数。"""
+    n = 0
+    for b in blocks:
+        depth, inside = 0, False
+        for r in b.el.iter(W("r")):
+            fc, it = r.find(W("fldChar")), r.find(W("instrText"))
+            if fc is not None:
+                depth += {"begin": 1, "end": -1}.get(fc.get(W("fldCharType")), 0)
+                inside = inside and depth > 0
+            elif it is not None and re.match(r"\s*NOTEREF\b", it.text or ""):
+                inside = True
+                n += 1
+            elif inside and r.find(W("t")) is not None:
+                if r.find(W("rPr")) is None:
+                    r.insert(0, OxmlElement("w:rPr"))
+                _set_child(r.find(W("rPr")), "rFonts", RPR_ORDER, ascii="宋体", hAnsi="宋体", eastAsia="宋体", hint="eastAsia")
+    return n
+
+
+def _lost_marks(blocks, rep):
+    """字色、突出显示会统一去掉（规范的正文是黑字）：在报告里说一声。"""
+    n = 0
+    for b in blocks:
+        for rPr in b.el.iter(W("rPr")) if b.zone in ("zh_abs", "en_abs", "body", "appendix", "ack") and b.role != "other" else ():
+            c, h = rPr.find(W("color")), rPr.find(W("highlight"))
+            if rPr.getparent().tag == W("r") and (h is not None and h.get(W("val")) != "none" or c is not None and c.get(
+                    W("val"), "auto").lower() not in ("auto", "000000", "0d0d0d", "1a1a1a", "262626", "333333")):
+                n += 1
+    if n:
+        rep.count("彩色字、突出显示的底色去掉，统一成黑字（加粗、下划线、着重号保留）", n)
+
+
 def _drop_outline(doc, p):
     """原样保留的段落不进目录：它若用着标题样式（或带大纲级别），换成默认段落样式。
     外观已由 freeze_originals 写成直接格式，换样式不影响显示。"""
@@ -3739,6 +4380,161 @@ def _drop_outline(doc, p):
         set_ppr(p, "outlineLvl", val=9)
 
 
+# ───────────────────────── 自动编号 ─────────────────────────
+
+def _num_text(fmt, n):
+    """自动编号的一个数字显示成什么；项目符号返回 None。"""
+    if fmt == "bullet":
+        return None
+    if fmt in ("chineseCounting", "chineseCountingThousand", "taiwaneseCounting", "taiwaneseCountingThousand", "japaneseCounting"):
+        return int_cn(n) if n < 100 else str(n)
+    if fmt in ("upperLetter", "lowerLetter"):
+        s = chr(65 + (n - 1) % 26) * ((n - 1) // 26 + 1)
+        return s if fmt == "upperLetter" else s.lower()
+    if fmt in ("upperRoman", "lowerRoman"):
+        s = ""
+        for v, r in ((100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")):
+            s, n = s + r * (n // v), n % v
+        return s if fmt == "upperRoman" else s.lower()
+    if fmt.startswith("decimalEnclosedCircle") and 1 <= n <= 20:
+        return chr(0x245F + n)
+    return "%02d" % n if fmt == "decimalZero" else "" if fmt == "none" else str(n)
+
+
+def auto_numbers(doc):
+    """Word 自动编号显示出来的文字：{段落: (编号文字，项目符号为 None, 所属的多级列表)}。编号写在样式里的也算。"""
+    try:
+        root = doc.part.numbering_part.element
+    except (KeyError, NotImplementedError, AttributeError):
+        return {}
+    val = lambda el, tag, d=None: el.find(W(tag)).get(W("val")) if el is not None and el.find(W(tag)) is not None else d
+    levels, nums = {}, {}
+    for a in root.findall(W("abstractNum")):
+        levels[a.get(W("abstractNumId"))] = {int(x.get(W("ilvl"))): x for x in a.findall(W("lvl"))}
+    for x in root.findall(W("num")):
+        over = {int(o.get(W("ilvl"))): o for o in x.findall(W("lvlOverride"))}
+        nums[x.get(W("numId"))] = (val(x, "abstractNumId"), over)
+    styles = {st.get(W("styleId")): st for st in doc.styles.element.findall(W("style"))}
+    by_style = {val(lv, "pStyle"): (a, k) for a, lvs in levels.items() for k, lv in lvs.items() if val(lv, "pStyle")}
+    out, count, started = {}, {}, set()
+    for p in doc.element.body.iter(W("p")):
+        pPr = p.find(W("pPr"))
+        sid, seen, num, lvl = val(pPr, "pStyle"), set(), None, None
+        for src in [pPr]:
+            np = src.find(W("numPr")) if src is not None else None
+            if np is not None:
+                num, lvl = val(np, "numId"), val(np, "ilvl")
+        while num is None and sid in styles and sid not in seen:
+            seen.add(sid)
+            np = styles[sid].find(W("pPr") + "/" + W("numPr"))
+            if np is not None and val(np, "numId") is not None:
+                num, lvl = val(np, "numId"), val(np, "ilvl")
+                if lvl is None and sid in by_style and nums.get(num, (None,))[0] == by_style[sid][0]:
+                    lvl = by_style[sid][1]
+            sid = val(styles[sid], "basedOn")
+        if num not in nums or num == "0":
+            continue
+        a, over = nums[num]
+        k, lvs = int(lvl or 0), levels.get(a, {})
+        if k not in lvs:
+            continue
+        cur = count.setdefault(a, {})
+
+        def first(j):
+            o = over.get(j)
+            return int(val(o, "startOverride") or val(lvs.get(j), "start", "1")) if o is not None else int(val(lvs.get(j), "start", "1"))
+        if over and (num, k) not in started and k in over and over[k].find(W("startOverride")) is not None:
+            cur.pop(k, None)                      # “重新开始编号”
+        started.add((num, k))
+        cur[k] = cur[k] + 1 if k in cur else first(k)
+        for j in [j for j in cur if j > k]:
+            del cur[j]
+        legal = lvs[k].find(W("isLgl")) is not None
+
+        def shown(m):
+            j = int(m.group(1)) - 1
+            fmt = val(lvs.get(j), "numFmt", "decimal")
+            return _num_text("decimal" if legal and fmt != "none" else fmt, cur.get(j, first(j))) or ""
+        if val(lvs[k], "numFmt", "decimal") == "bullet":
+            out[p] = (None, a)
+        else:
+            out[p] = (re.sub(r"%([1-9])", shown, val(lvs[k], "lvlText", "") or ""), a)
+    return out
+
+
+def _write_number(p, text):
+    """把自动编号写成文字，去掉自动编号。"""
+    if para_text(p) or has_math(p):
+        prepend_text(p, text)
+    else:
+        p.append(make_run(text.strip()))
+    if p.find(W("pPr")) is not None:
+        _drop(p.find(W("pPr")), "numPr")
+
+
+def write_label_numbers(doc, rep):
+    """有的模板把“图1”“表1”“附录1”也做成自动编号（段落文字里没有）：写成文字，后面才认得出是图表题、附录标题。"""
+    n = 0
+    for p, (text, _) in auto_numbers(doc).items():
+        if text and re.match(r"^\s*(?:附录|图|表)\s*[\dA-Z一二三四五六七八九十]", text):
+            _write_number(p, text.rstrip() + " ")
+            if p.find(W("pPr")) is not None:
+                set_ppr(p, "numPr").append(OxmlElement("w:numId"))
+                p.find(W("pPr") + "/" + W("numPr") + "/" + W("numId")).set(W("val"), "0")
+            n += 1
+    if n:
+        rep.count("自动编号生成的“图1”“表1”“附录1”写成文字", n)
+
+
+def keep_auto_numbers(doc, blocks, rep):
+    """标题以外的自动编号：四级以后标题的（1）①写成文字；表格里的序号写成文字；列表的编号写在样式里的，换样式前抄到段落上。
+    必须在改样式之前。"""
+    nums = auto_numbers(doc)
+    main = {nums[b.el][1] for b in blocks if b.role in ("h1", "h2", "h3") and b.el in nums}
+    texts = cells = 0
+    lists = set()
+    for b in blocks:
+        if b.zone not in ("body", "appendix", "ack", "zh_abs", "en_abs"):
+            continue
+        if b.kind == "tbl" and b.role == "tbl":
+            for p in b.el.iter(W("p")):
+                if p in nums:
+                    _write_number(p, (nums[p][0] if nums[p][0] is not None else "•") + (" " if para_text(p).strip() else ""))
+                    cells += 1
+        elif b.kind == "p" and b.role in ("body", "app_sub") and b.el in nums:
+            text, a = nums[b.el]
+            if b.role == "app_sub" or a in main and text:
+                if text and not (b.role == "app_sub" and a in main):
+                    if re.fullmatch(r"[①-⑳]", text):       # 规范：不宜用 ①② 作正文内容的序号
+                        text = f"{ord(text) - 0x245F}）"
+                    _write_number(b.el, text if text[-1:] in ")）、．①②③④⑤⑥⑦⑧⑨⑩" else text + " ")
+                    texts += 1
+            elif b.el.find(W("pPr") + "/" + W("numPr")) is None:
+                sid, st = b.el.find(W("pPr") + "/" + W("pStyle")).get(W("val")), None
+                by_id = {s.get(W("styleId")): s for s in doc.styles.element.findall(W("style"))}
+                while sid in by_id and st is None:
+                    st = by_id[sid].find(W("pPr") + "/" + W("numPr"))
+                    base = by_id[sid].find(W("basedOn"))
+                    sid = base.get(W("val")) if base is not None else None
+                _insert_ordered(b.el.find(W("pPr")), copy.deepcopy(st), PPR_ORDER)
+            if b.role == "body" and a not in main:
+                lists.add(a)
+    for a in doc.part.numbering_part.element.findall(W("abstractNum")) if lists else ():
+        for lvl in a.findall(W("lvl")) if a.get(W("abstractNumId")) in lists else ():        # 编号后面空一格，不跳到很远的制表位
+            old = lvl.find(W("suff"))
+            if old is not None:
+                lvl.remove(old)
+            suff = OxmlElement("w:suff")
+            suff.set(W("val"), "space")
+            at = next((x for x in lvl if x.tag in (W("lvlText"), W("lvlPicBulletId"), W("lvlJc"), W("pPr"), W("rPr"))), None)
+            if at is not None:
+                at.addprevious(suff)
+    if texts:
+        rep.count("四级以后标题、附录小标题的自动编号写成文字（规范：四级以后的标题用常规小四号宋体）", texts)
+    if cells:
+        rep.count("表格里的自动编号写成文字", cells)
+
+
 # ───────────────────────── 主流程 ─────────────────────────
 
 def format_document(doc, blocks, rep, renumber=True, reorder_refs=True):
@@ -3746,6 +4542,8 @@ def format_document(doc, blocks, rep, renumber=True, reorder_refs=True):
     compute_zones(blocks)
     structure_warnings(doc, blocks, rep)   # 必须在去掉分节符之前（要看原来的横向页）
     freeze_originals(doc, blocks)      # 必须在改样式之前
+    keep_auto_numbers(doc, blocks, rep)
+    _lost_marks(blocks, rep)
     S = ensure_styles(doc)
     keep_rs = _keep_rstyles(doc)
     strip_sections_and_breaks(doc, blocks)
@@ -3780,10 +4578,12 @@ def format_document(doc, blocks, rep, renumber=True, reorder_refs=True):
     compute_zones(blocks)
 
     if renumber:
-        renumber_headings(blocks, rep)
+        renumber_headings(doc, blocks, rep)
     blocks = split_soft_returns(blocks, rep)
+    blocks = hash_labels(blocks, rep)
     renumber_references(blocks, rep)
     blocks = convert_equation_tables(blocks, S["equation"], rep)
+    blocks = subfigure_rows(blocks, rep)
     appendix_numbers(doc, blocks, rep)
     sequential_numbers(doc, blocks, rep)
     blocks = normalize_blanks(blocks, rep)
@@ -3833,6 +4633,10 @@ def format_document(doc, blocks, rep, renumber=True, reorder_refs=True):
                 rep.count("公式为 Word 公式（显示模式居中），编号（n）靠右")
             elif is_figure_block(b.el):
                 format_figure_table(b.el, S, keep_rs, rep)
+                nxt = next((x for x in blocks[bi + 1:] if x.role != "blank"), None)
+                if nxt is not None and nxt.role == "fig_caption":          # 下面还有总图题：不分页
+                    for fp in figure_table_paras(b.el)[1]:
+                        set_ppr(fp, "keepNext")
             elif b.zone not in ("cover", "decl"):
                 nxt = next((x for x in blocks[bi + 1:] if not (x.kind == "p" and (x.role == "blank" or not
                                                                                    para_text(x.el).strip()))), None)
@@ -3933,8 +4737,11 @@ def format_document(doc, blocks, rep, renumber=True, reorder_refs=True):
         elif role == "equation" and tab_equation(p):
             rep.count("文字公式：居中、编号（n）靠右")
         reset_ppr(p, S[style_of[role]], keep=keep)
-        if role in ("tbl_caption", "tbl_unit"):
-            set_ppr(p, "keepNext")   # 表题、单位和表不分页
+        if keep == ("numPr",) and p.find(W("pPr") + "/" + W("numPr")) is not None:      # 列表项：和正文一样首行缩进两字、回行顶格
+            set_ppr(p, "ind", left=0, leftChars=0, firstLine=480, firstLineChars=200)
+        if role in ("tbl_caption", "tbl_unit") or role == "fig_caption" and _SUB_CAPTION.match(para_text(p).strip()) and any(
+                x.role == "fig_caption" for x in blocks[bi + 1:bi + 3]):
+            set_ppr(p, "keepNext")   # 表题、单位和表不分页；(a)(b) 子图题和总图题不分页
         if role in ("zh_keywords", "en_keywords") and not has_field(p):
             keyword_layout(p, role == "en_keywords")
         if role == "equation" and "\t" not in para_text(p):
@@ -3953,7 +4760,8 @@ def format_document(doc, blocks, rep, renumber=True, reorder_refs=True):
             rep.count("四级及以下标题去掉加粗（规范：四级以后的标题用常规小四号宋体）")
         clean_runs(p, keep_rs, bold="keep" if role in ("body", "ref_item", "equation", "figure", "zh_keywords",
                                                        "en_keywords", "tbl_note", "tbl_unit") else "drop")
-        if role in ("body", "tbl_note") and b.zone in ("body", "appendix"):   # 表注里的“资料来源：……[3]”也是引用
+        if b.zone in ("body", "appendix") and role in (          # 表注里的“资料来源：……[3]”、图表题里的也是引用
+                "body", "tbl_note", "fig_caption", "tbl_caption", "h1", "h2", "h3", "app_sub"):
             superscript_citations(p, rep)
         if role == "body" and has_tall_math(p):
             # 固定值 20 磅会把分式、求和号等高公式裁掉，改成“最小值 20 磅”：普通行仍是 20 磅
@@ -3962,12 +4770,18 @@ def format_document(doc, blocks, rep, renumber=True, reorder_refs=True):
         if role in label:
             rep.count(label[role])
 
+    superscript_elsewhere(doc, blocks, rep)
     if reorder_refs:
         reorder_references(doc, blocks, rep)
     format_code_blocks(blocks, S, rep)
     conform_formulas(doc, blocks, rep)
     song_symbols(blocks, rep)
     place_units(blocks)
+    heads = {"h1", "h2", "h3", "app_sub", "appendix_heading", "appendix_title"}
+    for prev, b in zip(blocks, blocks[1:]):          # 标题后面直接是图表时，中间的空行也要“与下段同页”，标题才不会孤零零留在页底
+        if b.role == "blank" and b.kind == "p" and (prev.role in heads or prev.role == "blank" and prev.el.find(
+                W("pPr") + "/" + W("keepNext")) is not None):
+            set_ppr(b.el, "keepNext")
     # 两个表格紧挨着时 Word 会把它们并成一个表，中间垫一个空段（连续的公式表格并在一起无妨，不垫）
     sep = []
     for b in blocks:
@@ -3988,6 +4802,10 @@ def format_document(doc, blocks, rep, renumber=True, reorder_refs=True):
     if notes > 10:                 # 分节重建之后再设，先设会被覆盖
         for nr in doc.element.body.iter(W("numRestart")):
             nr.set(W("val"), "eachPage")
+    refs = _note_refs(blocks)
+    if refs and notes > 10:
+        rep.warn(f"正文里有 {refs} 处“见脚注①”这样的交叉引用：脚注改成每页重新编号后，光看序号分不清是哪一页的，"
+                 "请改成“见第×页脚注①”，或直接把注的内容写在这里")
     clean_settings(doc)
-    content_checks(blocks, rep)
+    content_checks(doc, blocks, rep)
     return blocks

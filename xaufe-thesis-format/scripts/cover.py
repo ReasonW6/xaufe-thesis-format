@@ -43,6 +43,9 @@ INFO_FIELDS = (("author", "学生姓名："), ("student_id", "学　　号："),
                ("class", "班　　级："), ("advisor", "指导教师："))
 
 
+INLINE_SUB = re.compile(r"^(.{4,}?)\s*((?:——|—|－－|--)\s*(?:以|基于|来自).{3,})$")      # “××研究——以××为例”写在一行
+
+
 def split_title(title, width=COVER_LINE):
     """封面题目太长时分成两行：优先在“的、与、和、及、——、标点”之后断开，不拆开词语和英文单词。"""
     if len(title) <= width:
@@ -147,6 +150,11 @@ def _table(rows, ind, widths):
             p = _para("left" if ci == 0 else "center")
             if text:
                 p.append(_font_run(xf.make_run(text), *font))
+            elif ci:                          # 空格子也写好字体字号，学生直接在模板里填就是对的
+                mark = _font_run(xf.make_run(""), *font).find(W("rPr"))
+                pPr = p.find(W("pPr"))
+                if mark is not None and pPr is not None:
+                    pPr.append(mark)
             tc.append(p)
             tr.append(tc)
         tbl.append(tr)
@@ -173,7 +181,7 @@ def build(doc, meta):
     if meta.get("subtitle"):   # 规范：副标题四号黑体（不加粗），正标题下居中，前加破折号
         rows.append(("", title_font, "——" + meta["subtitle"].strip().lstrip("—"), sub_font, True))
     while len(rows) < TITLE_ROWS:
-        rows.append(("", title_font, "", title_font, False))
+        rows.append(("", title_font, "", sub_font if len(rows) == TITLE_ROWS - 1 else title_font, False))
     out.append((_table(rows, TITLE_IND, (TITLE_LABEL_W, TITLE_W)), "tbl", "tbl"))
     out.append((_para(line=ROW, rule="exact"), "p", "cover"))
 
@@ -234,6 +242,15 @@ def _lines(b):
     return out
 
 
+def arabic_date(s):
+    """“二〇二七年五月八日”→“2027年5月8日”（规范：数字用阿拉伯数字）；别的写法原样返回。"""
+    m = re.fullmatch(r"([〇○ΟO零一二三四五六七八九]{4})年(?:([一二三四五六七八九十]{1,3})月)?(?:([一二三四五六七八九十]{1,3})日)?", s)
+    if not m:
+        return s
+    year = "".join(str("零一二三四五六七八九".find(c)) if c in "零一二三四五六七八九" else "0" for c in m.group(1))
+    return f"{year}年" + "".join(f"{xf.cn_int(v)}{u}" for v, u in ((m.group(2), "月"), (m.group(3), "日")) if v)
+
+
 def parse(blocks):
     """从封面块里读出题目、姓名等。读不准（有认不出的文字、文本框里有字等）时返回 (None, 原因)。"""
     meta, in_title, title_parts = {}, False, []
@@ -289,7 +306,11 @@ def parse(blocks):
     if not title_parts and "title" not in meta and not any(k in meta for k, _ in INFO_FIELDS):
         return None, "封面上没找到“论文题目”和姓名等信息"
     meta["title"] = "".join(title_parts).strip()
-    date = norm(meta.get("date", ""))
+    m = INLINE_SUB.match(meta["title"])
+    if m and not meta.get("subtitle"):
+        meta["title"], meta["subtitle"] = m.group(1), m.group(2).lstrip("—－- ").strip()
+    date = meta["date"] = arabic_date(norm(meta["date"])) if re.search(r"[〇○ΟO零一二三四五六七八九]{4}年", norm(meta.get("date", ""))) else meta.get("date", "")
+    date = norm(date)
     m = re.fullmatch(r"(\d{4})年(\d{0,2})月(\d{0,2})日?", date)
     if not re.search(r"\d", date):
         meta["date"] = ""

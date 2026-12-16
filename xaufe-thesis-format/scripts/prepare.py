@@ -243,8 +243,14 @@ def endnotes_to_footnotes(doc, rep):
 
 # ───────────────────────── 文本框 ─────────────────────────
 
-_TEMPLATE_NOTE = re.compile(r"字号|号字|黑体|宋体|楷体|仿宋|Times New Roman|磅|行距|居中|顶格|缩进|页边距|样式|"
-                            r"段前|段后|加粗|格式|模板|此处|请在|删除本|替换", re.I)
+# 模板里讲格式的说明框：写着字体字号的规格，或“请在此处……”“删除本框”这类话。只碰巧有“黑体”“格式”两个字的是作者的内容
+_TEMPLATE_SPEC = re.compile(r"[初小一二三四五六七]号|\d+(?:\.\d+)?\s*(?:磅|倍行距)|黑体|宋体|楷体|仿宋|Times\s*New\s*Roman|行距|居中|顶格|首行缩进|页边距|"
+                            r"段前|段后|加粗|字体|字号", re.I)
+_TEMPLATE_ASK = re.compile(r"(?:请|可)?在?此处(?:填写|输入|插入|键入|写)|请(?:删除|替换|在此|填写)|删除(?:本|此|该)(?:文本)?框|(?:本|此)(?:文本框|批注框|说明).{0,12}(?:删除|删掉)")
+
+
+def _is_template_note(text):
+    return len(text) < 300 and (bool(_TEMPLATE_ASK.search(text)) or len({m.group(0) for m in _TEMPLATE_SPEC.finditer(text)}) >= 2)
 
 
 def _textbox_kind(container):
@@ -274,13 +280,22 @@ def unwrap_textboxes(doc, blocks, rep):
     """正文部分（封面、声明之外）的单独文本框：像模板说明的删掉；其余把内容放回正文、紧跟在锚定段落之后。
     返回新的 blocks。"""
     xf.compute_zones(blocks)
-    out, deleted, moved = [], 0, 0
-    for b in blocks:
+    out, deleted, moved, dropped = [], 0, 0, []
+    for i, b in enumerate(blocks):
         out.append(b)
         if b.kind != "p" or b.zone in ("cover", "decl"):
             continue
         boxes = standalone_textbox_runs(b.el)
         if not boxes:
+            continue
+        below = next((x for x in blocks[i + 1:] if x.role != "blank"), None)
+        if len(boxes) == 1 and not norm(para_text(b.el)) and below is not None and below.role == "fig_caption" \
+                and not _is_template_note(norm("".join(t.text or "" for t in boxes[0][2].iter(W("t"))))):
+            b.role = "figure"                    # 下面就是图题：文本框本身是一张图（案例框、流程框），留着，改成嵌入型
+            for tx in b.el.iter(W("txbxContent")):
+                for r in tx.iter(W("r")):
+                    xf.set_run_font(r, 10.5)
+            rep.count("作图用的文本框（下面有图题）：改成嵌入型，框里文字五号")
             continue
         anchor = b.el
         for run, cont, tx in boxes:
@@ -291,8 +306,9 @@ def unwrap_textboxes(doc, blocks, rep):
             if not text:
                 deleted += 1
                 continue
-            if _TEMPLATE_NOTE.search(text) and len(text) < 300:
+            if _is_template_note(text):
                 deleted += 1
+                dropped.append(text[:24])
                 continue
             for child in tx:
                 if child.tag not in (W("p"), W("tbl")):
@@ -317,7 +333,9 @@ def unwrap_textboxes(doc, blocks, rep):
         if b.role not in ("figure",) and not norm(para_text(b.el)) and not xf.has_image(b.el):
             b.role = "blank"
     if deleted:
-        rep.count(f"删除了正文里 {deleted} 个模板说明 / 空白文本框")
+        rep.count(f"删除了正文里 {deleted} 个模板说明 / 空白文本框" + (f"（{'、'.join(f'“{x}…”' for x in dropped[:6])}）" if dropped else ""))
+        if dropped:
+            rep.warn(f"删掉了 {len(dropped)} 个像模板格式说明的文本框（如“{dropped[0]}…”）；如果是自己写的内容，请从原稿复制回来")
     if moved:
         rep.count(f"正文里 {moved} 个浮动文本框的内容放回正文（紧跟原位置），按正文格式排版")
         rep.warn(f"有 {moved} 个浮动文本框的内容已经放回正文段落里，请看一眼位置是否合适（原来是浮在页面上的）")

@@ -17,6 +17,7 @@ Word 公式都适用），运算符、括号、求和号这些正文字体里没
 """
 import copy
 import re
+import unicodedata
 
 from lxml import etree
 
@@ -451,7 +452,9 @@ class Parser:
             return self.environment(font)
         if name in ("displaystyle", "textstyle", "limits", "nolimits", "nonumber", "notag", "label", "tag", "tag*", "hline"):
             if name in ("label", "tag", "tag*"):
-                self.raw_arg()
+                arg = "".join(self.raw_arg())
+                if self.unknown is not None:
+                    self.unknown.append(f"\\{name}{{{arg}}}（编号由脚本按全文顺序自动编，这一项去掉了）")
             return None
         if name in ("big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr", "bigm", "Bigm", "Biggl",
                     "Biggr"):
@@ -503,6 +506,8 @@ class Parser:
         env = "".join(self.raw_arg()).rstrip("*")
         if env in ("array", "alignat", "alignedat"):
             self.raw_arg()   # 列格式 / 对齐组数
+        elif self.unknown is not None and env not in _ENVS:
+            self.unknown.append(f"\\begin{{{env}}}")
         rows, row = [], []
         while True:
             t = self.peek()
@@ -935,8 +940,18 @@ def conform(om, names=()):
     return etree.tostring(om) != before
 
 
+_ENVS = {"aligned", "align", "split", "eqnarray", "gather", "gathered", "multline", "equation", "cases", "dcases", "rcases", "matrix", "pmatrix",
+         "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "smallmatrix", "subarray", "array", "alignat", "alignedat"}
+
+
+def _group_names(src):
+    """连着写的多字母名称是一个整体：Control_{it} 的下标属于整个词，\\ln GDP 的 ln 管到整个 GDP（不是只管第一个字母）。"""
+    src = re.sub(r"(?<![\\A-Za-z_^])([A-Za-z]*[A-Z][A-Za-z]+|[A-Z][a-z]+|[a-z]{4,})(?=\s*_)", r"{\1}", src)
+    return re.sub(r"(\\(?:ln|log|lg|exp)(?:\s*_\s*(?:\{[^{}]*\}|\w))?)\s+([A-Z][A-Za-z]+|[a-z]{3,})(?![A-Za-z}])", r"\1 {\2}", src)
+
+
 def parse(src, unknown=None):
-    p = Parser(src, unknown)
+    p = Parser(_group_names(src), unknown)
     items = p.expr()
     if p.peek() is not None:
         raise LatexError(f"多余的 “{p.peek()}”")
@@ -1005,15 +1020,46 @@ def fallback_omath(text):
 
 # ───────────────────────── Word 文字公式 → LaTeX ─────────────────────────
 
+_MARKS = {"\u0302": "\\hat", "\u0303": "\\tilde", "\u0304": "\\bar", "\u0307": "\\dot", "\u0308": "\\ddot"}
+
+
 def _esc(s):
-    """Word 里手打的公式文字：^ _ { } \\ 按 LaTeX / Word 线性格式的意思理解（x^2、h_{t-1}、\\alpha 都常见），
-    中文包进 \\text{}。解析不了时调用方会退回“整串放进一个公式 run”，不会丢字。"""
-    out = []
-    for ch in s:
-        if CJK.search(ch):
+    """Word 里手打的公式文字：^ _ \\ 和跟在它们后面的 { } 按 LaTeX / Word 线性格式的意思理解（x^2、h_{t-1}、\\alpha 都常见），
+    别处的 { } 是写在式子里的花括号（A = {1,2,3}），~ 是“服从”；中文包进 \\text{}。
+    解析不了时调用方会退回“整串放进一个公式 run”，不会丢字。"""
+    out, stack = [], []
+    s = unicodedata.normalize("NFC", s)
+    if "\\" not in s:         # N_param：不写花括号的下标，连着的小写字母都算（x_iy_i 里的 y 另有下标，不算）
+        s = re.sub(r"_([a-z]{2,})(?![A-Za-z])", lambda m: "_{" + m.group(1) + "}" if s[m.end():m.end() + 1] not in ("_", "^")
+                   else "_{" + m.group(1)[:-1] + "}" + m.group(1)[-1], s)
+    skip = 0
+    for k, ch in enumerate(s):
+        if skip:
+            skip -= 1
+            continue
+        loose = s[k + 1:k + 2] if s[k + 1:k + 2] in _MARKS else ""
+        base = unicodedata.normalize("NFD", ch + loose)
+        if len(base) == 2 and base[1] in _MARKS:         # ŷ、x̄：字母上加的帽子、横线
+            out.append(_MARKS[base[1]] + "{" + base[0] + "}")
+            skip = len(loose)
+        elif ch in "Σ∑" and (ch == "∑" or re.match(r"\s*(?:_\{?[A-Za-z]\w*\s*[=∈]|_[a-z](?![a-z])|[(\[（|])", s[k + 1:])
+                             or re.search(r"(?:^|[=＝(（/+\-−)])\s*$", s[:k]) and re.match(r"\s*[A-Za-zα-ωŷ]", s[k + 1:])):
+            out.append("\\sum ")                         # 求和；单独的 Σ（协方差矩阵）照写
+        elif ch in "∏∫":
+            out.append({"∏": "\\prod ", "∫": "\\int "}[ch])
+        elif CJK.search(ch):
             out.append("\\text{%s}" % ch)
-        elif ch in "&#":
+        elif ch in "&#%":
             out.append("\\" + ch)
+        elif ch == "{":
+            stack.append(bool(re.search(r"(?:[\^_]|\\[A-Za-z]+|(?<=[^\\])\})$", s[:k].rstrip())))
+            out.append("{" if stack[-1] else "\\{")
+        elif ch == "}":
+            out.append("}" if stack and stack.pop() else "\\}")
+        elif ch in "~∼～":
+            out.append("\\sim ")
+        elif ch == "\\" and not re.match(r"[A-Za-z{},;!|\\]", s[k + 1:]):
+            out.append("\\setminus ")
         else:
             out.append(ch)
     return "".join(out)

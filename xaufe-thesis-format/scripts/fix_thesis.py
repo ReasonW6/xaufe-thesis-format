@@ -44,9 +44,14 @@ APPX = re.compile(r"^\s*附\s*录\s*([0-9A-Za-z%s]{0,3})\s*[:：、.．]?\s*(.*?
 EN_META = re.compile(r"^\s*(?:author|tutor|student|adviser|advisor|supervisor|name|major|specialty|college|school|"
                      r"department|class)\s*[:：]", re.I)
 ZH_META = re.compile(r"学生|指导|导师|专业|学院|姓名|班级|学号")
-DATE_LIKE = re.compile(r"\d{4}\s*年|[〇○Ο零一二]{4}\s*年|^\d{4}[-./]\d{1,2}")
+DATE_LIKE = re.compile(r"\d{4}\s*年|[〇○ΟO零一二三四五六七八九]{4}\s*年|^\d{4}[-./]\d{1,2}")
 REF_TYPE = re.compile(r"\[(?:M|C|G|N|J|D|R|S|P|A|Z|DB|CP|EB)(?:/(?:OL|MT|DK|CD))?\]")
 NOTE_RE = re.compile(r"^(?:附?注[:：]|注\d|说明[:：]|资料来源|数据来源|来源[:：])")
+
+
+# 参考文献里按语种、类型分组的小标题（“中文文献”“二、外文参考文献”“期刊类：”）
+REF_GROUP = re.compile(r"^[（(【\[]?(?:[%s\d]{1,2}[)）、.．])?(?:(?:中|英|外|日|俄|德|法|汉|西)文|国内|国外|中国|外国|著作|专著|图书|书籍|期刊|论文|学位论文|报纸|"
+                       r"法律法规|规范性文件|标准|网络|网站|电子|其他|主要)+(?:的)?(?:参考)?(?:文献|资料|著作|书目|期刊|论文|部分|类|资源)?(?:部分|类)?[)）】\]]?[:：]?$" % CN_NUM)
 
 
 def core(n):
@@ -118,6 +123,7 @@ class Feat:
         self.brk_before = self.brk_after = False
         self.level = self.size = None
         self.heading_look = False
+        self.style = ""
         self.plain_code = False     # 用正文字体贴进来的代码（mark_plain_code 判定）
         if b.kind != "p":
             return
@@ -148,7 +154,7 @@ class Feat:
         sizes = {int(x.get(W("val"))) / 2 for r in xf.iter_runs(p) if norm("".join(t.text or "" for t in r.findall(W("t"))))
                  for x in [r.find(W("rPr") + "/" + W("sz"))] if x is not None and (x.get(W("val")) or "").isdigit()}
         self.size = sizes.pop() if len(sizes) == 1 else st.size(sid) if not sizes else None     # 整段统一的字号
-        name = st.name(sid)
+        name = self.style = st.name(sid)
         m = re.match(r"^(?:heading|标题)\s*([1-9])$", name)
         ol = direct_ol if direct_ol is not None else st.outline(sid)
         if m:
@@ -219,6 +225,25 @@ def mark_plain_code(blocks, feats):
         else:
             run.append((i, scores))
     close()
+
+
+def mark_pseudo_code(blocks, feats):
+    """伪代码（输入、输出、for … do、end for）和 YAML 配置：缩进是内容的一部分，按代码排。"""
+    for like, whole in ((xf.pseudo_line, xf.looks_pseudo), (xf.config_line, xf.looks_config)):
+        run = []
+        for i, (b, f) in enumerate(zip(blocks + [None], feats + [None])):
+            if f is not None and f.blank and run and not f.brk_before and not f.brk_after:
+                continue
+            if f is not None and b.kind == "p" and f.n and not (f.img or f.math or f.tocish or f.capstyle or f.level or f.plain_code):
+                pad = " " * (xf._direct_indent(b.el) // 120)
+                lines = [pad + x for x in xf.para_lines(b.el) if x.strip()]
+                if all(like(x) for x in lines):
+                    run.append((i, lines))
+                    continue
+            if run and whole([x for _, ls in run for x in ls]):
+                for k, _ in run:
+                    feats[k].plain_code = True
+            run = []
 
 
 def cover_title_without_label(blocks, forced):
@@ -302,13 +327,53 @@ def _toc_field_span(blocks, feats):
     return span
 
 
+def _typed_toc(blocks, feats):
+    """手打的目录，页码前面只有空格、甚至没写页码：“目录”下面的短行，去掉末尾的页码后和后文某一段一样的，就是目录条目。"""
+    span = set()
+    k = next((i for i, f in enumerate(feats) if core(f.n) in ("目录", "目次")), None)
+    if k is None:
+        return span
+    bare = lambda n: re.sub(r"[.…·\s]*(?:\d{1,3}|[ivxlIVXL]{1,5})$", "", n)
+    last = {}
+    for i, f in enumerate(feats):
+        if f.n and len(f.n) <= 60 and blocks[i].kind == "p":
+            last[f.n] = i
+            last[re.sub(r"[（(【\[]?|[)）】\]]", "", f.n)] = i
+    miss, got, seen = 0, set(), set()
+    for i in range(k + 1, len(feats)):
+        f = feats[i]
+        if blocks[i].kind != "p" or f.img or f.math or f.n and f.n in seen:     # 目录里写过的标题又出现了：正文开始
+            break
+        if f.blank or not f.n:               # 只有分页符、分节符的段落也没有文字
+            continue
+        if f.tocish or len(f.n) <= 60 and f.n[-1] not in "。；;！!？?" and any(last.get(x, -1) > i for x in (f.n, bare(f.n))):
+            got.add(i)
+            seen |= {f.n, bare(f.n)}
+            miss = 0
+        else:
+            miss += 1
+            if miss > 2 or not re.search(r"\s\d{1,3}$", f.text.rstrip()) and f.n[-1] in END_PUNCT:
+                break
+            if re.search(r"[\s　]\d{1,3}$", f.text.rstrip()) and len(f.n) <= 60:
+                got.add(i)                          # 目录没更新，和正文标题对不上，但末尾有页码
+    if len(got) < 3:
+        return span
+    return set(range(k + 1, max(got) + 1))
+
+
 def date_line(n):
     """整行就是日期（“2026年5月”“日期：2026.5.20”）。题目、副标题里带年份（“以2019—2023年月度数据为例”）的不算。"""
     return bool(DATE_LIKE.search(n)) and len(re.sub(r"[\d年月日.\-/—–:：\sXx×_＿]|日期|完成|时间|签名|签字", "", n)) <= 3
 
 
+# “附录A给出了问卷”“附录1中的表2”“附录B是……”：句子，不是“附录A 调查问卷”这样的标题
+_APPX_SENTENCE = re.compile(r"^(?:给出|列出|列举|提供|展示|呈现|包括|包含|收录|记录|汇总|介绍|说明了|描述了|报告了|是|为|即|中|里|内|的|所|见|和|与|及|以及|则|还|也|主要|详细|[、，,）)])")
+
+
 def _pattern_level(f, scheme, h1_count):
     n = f.n
+    if xf._NUM_IDIOM.match(n) or re.match(r"^\d{1,2}[+＋/]", n):      # “5G技术的发展”“1+X证书”：数字是名称的一部分
+        return None
     if not n or len(n) > 40 or n[-1] in END_PUNCT or f.img or f.math:
         return None
     if scheme == "cn_sec":
@@ -362,9 +427,12 @@ def detect(doc, blocks, forced=None):
     st = StyleInfo(doc)
     feats = [Feat(b, st) for b in blocks]
     mark_plain_code(blocks, feats)
+    mark_pseudo_code(blocks, feats)
     toc_span = _toc_field_span(blocks, feats)
 
-    short = [f for f in feats if f.n and len(f.n) <= 40 and f.n[-1] not in END_PUNCT]
+    toc_span |= _typed_toc(blocks, feats)
+
+    short = [f for k, f in enumerate(feats) if k not in toc_span and f.n and len(f.n) <= 40 and f.n[-1] not in END_PUNCT]
     cn = sum(1 for f in short if re.match(r"^[%s]+、" % CN_NUM, f.n))
     arabic = sum(1 for f in short if re.match(r"^\d{1,2}[\.．]\d{1,2}(?!\d)", f.n))
     chap = sum(1 for f in short if re.match(r"^第[%s\d]+章" % CN_NUM, f.n))
@@ -467,7 +535,8 @@ def detect(doc, blocks, forced=None):
             return "code", "代码段落"
         # —— 各部分的标志性标题 ——
         if zone in ("cover", "decl") and "独创性" in n and "声明" in n and len(n) <= 40:
-            if pj is not None and feats[pj].n == "西安财经大学":
+            if pj is not None and re.fullmatch(r"西安财经大学(?:本科)?(?:毕业(?:论文|设计)(?:[（(]设计[)）])?)?", feats[pj].n) \
+                    and not (feats[i].brk_before or feats[pj].brk_after) and not n.startswith("西安财经大学"):
                 blocks[pj].role, blocks[pj].why = "decl_title", "声明标题首行"
             return "decl_title", "含“独创性…声明”"
         # 别的学校的声明页（“声明”“原创性声明”等）可能放在参考文献后面，认出来以便挪到封面之后
@@ -506,7 +575,10 @@ def detect(doc, blocks, forced=None):
             # “附录1”下一行不带编号的“附录××”（如模板占位字“附录标题”）是这个附录的标题，不是新的附录
             title_line = not label and pj is not None and blocks[pj].role == "appendix_heading"
             # “附录1表1 …”“附录1图2 …”是附录里的图表题（规范：附录图表编号前加“附录1”），不是附录标题
+            look = f.level or f.heading_look or zone in ("refs", "appendix", "ack") or f.brk_before
             if rest and len(norm(rest)) <= 30 and rest[-1] not in END_PUNCT and (label or f.level or f.heading_look) \
+                    and (look or re.match(r"^\s*附\s*录\s*[0-9A-Za-z%s]{1,3}[\s　:：、.．]" % CN_NUM, f.text)) \
+                    and not (_APPX_SENTENCE.match(rest) and not f.level) \
                     and not title_line and not re.match(r"^[-－]?\s*续?[图表]\s*\d", rest):
                 return "appendix_heading", "SPLIT_APPX"
         if c in ("致谢", "谢辞", "致谢词", "鸣谢", "后记") and (zone not in ("cover", "decl", "toc") or zone == "decl" and h1_count):
@@ -550,6 +622,16 @@ def detect(doc, blocks, forced=None):
                 if len(n) <= 60:
                     return "other", "⚠META"
         if zone == "refs":
+            numbered = any(x.role == "ref_item" and xf.REF_NUM.match(x.text) for x in blocks[:i])
+            has_no = xf.REF_NUM.match(f.text) or b.el.find(W("pPr") + "/" + W("numPr")) is not None
+            if REF_GROUP.match(n) and not REF_TYPE.search(f.text):
+                return "other", "⚠REFHEAD"
+            # 一条文献写成两段：网址另起一行，或上一段还没写完（没有句号，也没有类型标志）
+            if not has_no and pj is not None and blocks[pj].role == "ref_item" and (
+                    re.match(r"^(?:https?[:：]|www\.|doi[:：]?\s*10\.|10\.\d{4})", n, re.I) or numbered and not REF_TYPE.search(f.text)
+                    and re.search(r"[,，:：(（/-]$|[A-Za-z\u4e00-\u9fff]$", feats[pj].n) and not re.match(r"^[（(｛{【]", n)
+                    and re.match(r"^[\d(（,，:：A-Za-z\u4e00-\u9fff]", n) and not REF_TYPE.search(feats[pj].text)):
+                return "ref_item", "MERGE_REF"
             # 文献列表里夹着的说明文字（括号括起来的提示，或别的条目都有序号、它没有序号也没有 [J][M] 等类型标志）
             if not xf.REF_NUM.match(f.text) and not REF_TYPE.search(f.text) and (
                     re.match(r"^[（(｛{【]", n) or any(x.role == "ref_item" and xf.REF_NUM.match(x.text)
@@ -613,11 +695,11 @@ def detect(doc, blocks, forced=None):
                                or blocks[pj].why.startswith("⚠ 表题")) and NOTE_RE.match(n):
             return "tbl_note", "图表下方的注/来源"
         if zone == "appendix":
-            if pj is not None and blocks[pj].role == "appendix_heading" and (short_line(f, 30) or (
+            if pj is not None and blocks[pj].role == "appendix_heading" and blocks[pj].why != "SPLIT_APPX" and (short_line(f, 30) or (
                     len(n) <= 30 and n[-1] not in END_PUNCT and re.search(r"[一-鿿]{2}", n) and nj is not None
                     and not DATE_LIKE.search(n) and not re.match(r"^(?:[（(]?[%s\d]+[)）、\.．]|[①-⑳])" % CN_NUM, n))):
                 return "appendix_title", "“附录”下一行的短标题"
-            if short_line(f, 40) and (f.level or (f.heading_look and re.match(r"^[A-Z\d一二三四五六七八九十]+[\.．、]", n))):
+            if f.style == "附录小标题" or short_line(f, 40) and (f.level or (f.heading_look and re.match(r"^[A-Z\d一二三四五六七八九十]+[\.．、]", n))):
                 return "app_sub", "附录内的小标题"
             return "body", ""
         if zone == "ack":
@@ -676,7 +758,8 @@ _WHY_TEXT = {"STRIP_ZH": "去掉段首“摘要”标签", "STRIP_EN": "去掉�
              "SPLIT_ZH": "段首“摘要”标签拆成单独的标题", "SPLIT_EN": "段首“Abstract”标签拆成单独的标题",
              "SPLIT_APPX": "“附录X 标题”拆成两行", "MOVE_UP": "题目移到摘要标题上方",
              "⚠META": "⚠ 规范中没有这一行，原样保留",
-             "⚠REFNOTE": "⚠ 不像参考文献条目（无序号、无文献类型标志），原样保留"}
+             "⚠REFNOTE": "⚠ 不像参考文献条目（无序号、无文献类型标志），原样保留",
+             "⚠REFHEAD": "⚠ 参考文献里的分组小标题，不编号（重排条目时去掉）", "MERGE_REF": "上一条文献的后半段，并回去"}
 
 
 _HEADINGISH = re.compile(r"^(?:第[%s\d]+[章节]|[%s]+、|[（(][%s]+[)）]|\d{1,2}(?:[\.．]\d{1,2}){0,2}[\.．、]?(?![\d)）]))\s*\S"
@@ -757,6 +840,19 @@ def restructure(doc, blocks, rep):
             _new_para_before(blocks, blocks.index(b), head, "appendix_heading", b.zone)
             b.role, b.why = "appendix_title", "从“附录”行拆出的标题"
             rep.count("“附录X 标题”拆成“附录X”和下一行的附录标题")
+    for b in [x for x in blocks if x.why == "MERGE_REF"]:
+        prev = next((x for x in reversed(blocks[:blocks.index(b)]) if x.role == "ref_item"), None)
+        if prev is None:
+            continue
+        a, z = xf.para_text(prev.el), xf.para_text(b.el)
+        xf.strip_leading(b.el, len(z) - len(z.lstrip()))
+        if re.search(r"[A-Za-z0-9.,:]$", a) and re.match(r"[A-Za-z0-9]", z.lstrip()) and not re.search(r"[\u4e00-\u9fff]", a):
+            prev.el.append(xf.make_run(" "))
+        for c in [c for c in b.el if c.tag != W("pPr")]:
+            prev.el.append(c)
+        b.el.getparent().remove(b.el)
+        blocks.remove(b)
+        rep.count("分成两段写的参考文献并回一条")
     # 2) 写在“摘要/Abstract”下方的题目移到上方
     for b in [x for x in blocks if x.why == "MOVE_UP"]:
         i = blocks.index(b)
@@ -768,6 +864,18 @@ def restructure(doc, blocks, rep):
         blocks.insert(h, blocks.pop(i))
         b.why = "从摘要标题下方移上来"
         rep.count("论文题目移到“摘要/Abstract”标题上方")
+    for b in [x for x in blocks if x.role == "zh_title" and x.kind == "p" and not xf.has_field(x.el)]:
+        m = cover.INLINE_SUB.match(xf.para_text(b.el).strip())
+        if m:
+            xf.set_para_text(b.el, m.group(1))
+            i = blocks.index(b) + 1
+            p = OxmlElement("w:p")
+            p.append(xf.make_run(m.group(2)))
+            b.el.addnext(p)
+            nb = xf.Block(p, "p", "zh_subtitle")
+            nb.zone = b.zone
+            blocks.insert(i, nb)
+            rep.count("和论文题目写在同一行的副标题（“——以……为例”）另起一行")
     # 3) 中文摘要页没有题目：从封面取
     xf.compute_zones(blocks)
     for i, b in enumerate(blocks):
@@ -802,6 +910,9 @@ def restructure(doc, blocks, rep):
     if notes:
         rep.warn(f"参考文献列表里有 {len(notes)} 段不像文献条目（如“{notes[0]}”），没有编号、保持原样；"
                  "如果其实是文献，请补上序号或用 --set 编号=ref_item 指定")
+    groups = [norm(b.text)[:12] for b in blocks if b.why == "⚠REFHEAD"]
+    if groups:
+        rep.warn(f"参考文献里有分组小标题（{'、'.join(groups[:4])}），没有编号。规范要求文献按正文引用的先后连续编号，不分组")
     return reorder_parts(doc, blocks, rep)
 
 
@@ -905,6 +1016,7 @@ def _sign_key(label):
 def _sign_value(key, v):
     n = norm(v)
     if key == "date":
+        n = cover.arabic_date(n)
         if not re.search(r"\d", n):
             return ""
         m = re.fullmatch(r"(\d{4})年(\d{0,2})月(\d{0,2})日?", n)
@@ -916,6 +1028,11 @@ def normalize_decl_sign(blocks, rep):
     """声明页签名区统一成 2027 届封皮模板的文字（签名、专业、学号、日期四行，在页面右侧右对齐）。
     按项读：每项都认得出时才改（一行里写了几项的拆开，如“作者签名：　日期：”）；本人已经填的签名、专业、学号、日期照搬，
     模板占位字当空。有认不出的行时保持原样，并提示。"""
+    heads = [b for b in blocks if b.role == "decl_title" and b.kind == "p" and norm(b.text)]
+    if len(heads) == 2 and norm(heads[0].text + heads[1].text).replace("(", "（").replace(")", "）") \
+            == "西安财经大学本科毕业论文（设计）独创性及知识产权声明" and norm(heads[0].text) != "西安财经大学":
+        xf.set_para_text(heads[0].el, "西安财经大学")          # 标题折成两行的，按学校模板的折法
+        xf.set_para_text(heads[1].el, "本科毕业论文（设计）独创性及知识产权声明")
     signs = [b for b in blocks if b.role == "decl_sign"]
     if not signs:
         return
@@ -961,6 +1078,66 @@ def normalize_decl_sign(blocks, rep):
 
 
 _EN_CAPTION = re.compile(r"^[\s　]*(Figure|Fig\.?|Table|Tab\.?)[\s　]*(\d+(?:[.\-－—–]\d+)?)(?!\d)[\s　.．:：、]*", re.I)
+_CN_LABEL = re.compile(r"^[\s　]*(图表|表格)[\s　]*(\d+(?:[.\-－—–]\d+)?)(?!\d)")
+_CN_CHAPTER = re.compile(r"([图表])([\s　]*)([一二三四五六七八九十]{1,3})([\s　]*[\-－—–.．][\s　]*\d+)")
+_SEQ_NAME = re.compile(r"(\bSEQ\s+)\"?(?:Figure|Fig\.?|图表|图|Table|Tab\.?|表格|表)\"?(?=\s|$)", re.I)
+
+
+def word_labels(doc, rep):
+    """Word“插入题注”的默认标签：“图表 1”“表格 1”改成“图1”“表1”；标题编号是“第一章”时题注里的“图 一-1”改成“图 1-1”。
+    正文里的引用一起改。"""
+    ps = [p for p in doc.element.body.iter(xf.W("p")) if not any(a.tag == xf.W("txbxContent") for a in p.iterancestors())]
+    known, n, chap = {}, 0, False
+
+    def beside(el, step):
+        while el is not None and el.tag == xf.W("p") and not norm(xf.para_text(el)) and not xf.has_picture(el):
+            el = step(el)
+        return el
+    for p in ps:
+        t = xf.para_text(p)
+        if len(norm(t)) > 80 or not norm(t) or t.strip()[-1] in "。；;":
+            continue
+        m = _CN_CHAPTER.match(t.lstrip(" \t　"))
+        if m:
+            off = len(t) - len(t.lstrip(" \t　"))
+            xf.replace_span(p, off + m.start(3), off + m.end(3), str(xf.cn_int(m.group(3))))
+            chap = True
+            n += 1
+            continue
+        m = _CN_LABEL.match(t)
+        if not m:
+            continue
+        before, after = beside(p.getprevious(), lambda x: x.getprevious()), beside(p.getnext(), lambda x: x.getnext())
+        table = after is not None and after.tag == xf.W("tbl")
+        figure = before is not None and before.tag == xf.W("p") and xf.has_picture(before)
+        if not (table or figure or xf.has_field(p)):
+            continue
+        kind = "表" if m.group(1) == "表格" or table and not figure else "图"
+        xf.replace_span(p, 0, m.start(2), kind)
+        _seq_name(p, kind)
+        known[m.group(1), m.group(2)] = kind
+        n += 1
+    if not n:
+        return
+    for p in ps:
+        t = xf.para_text(p)
+        for m in reversed(list(re.finditer(r"(图表|表格)[\s　]*(\d+(?:[.\-－—–]\d+)?)(?![\d])", t))) if known else ():
+            if (m.group(1), m.group(2)) in known:
+                xf.replace_span(p, m.start(), m.start(2), known[m.group(1), m.group(2)])
+        t = xf.para_text(p)
+        for m in reversed(list(_CN_CHAPTER.finditer(t))) if chap else ():
+            xf.replace_span(p, m.start(3), m.end(3), str(xf.cn_int(m.group(3))))
+    rep.count("图表题的标签“图表 1”“表格 1”“图 一-1”改成“图1”“表1”的写法，正文里的引用同步改了", n)
+
+
+def _seq_name(p, kind):
+    """题注编号的域换成同一个序列名（SEQ 图 / SEQ 表），免得在 Word 里更新域时各编各的。"""
+    for x in p.iter(xf.W("instrText")):
+        x.text = _SEQ_NAME.sub(lambda m: m.group(1) + kind, x.text or "")
+    for x in p.iter(xf.W("fldSimple")):
+        x.set(xf.W("instr"), _SEQ_NAME.sub(lambda m: m.group(1) + kind, x.get(xf.W("instr"), "")))
+
+
 _EN_LABEL = re.compile(r"(?<![A-Za-z])(Figure|Fig\.?|Table|Tab\.?)[\s　]*(\d+(?:[.\-－—–]\d+)?)(?![\d])", re.I)
 
 
@@ -969,7 +1146,7 @@ def chinese_labels(doc, rep):
     中英文对照的英文题注（没有汉字）不动。"""
     ps = [p for p in doc.element.body.iter(xf.W("p")) if not any(a.tag == xf.W("txbxContent") for a in p.iterancestors())]
     zh = lambda s: "图" if s.lower().startswith("f") else "表"
-    n = 0
+    n, known = 0, set()
     for p in ps:
         t = xf.para_text(p)
         m = _EN_CAPTION.match(t)
@@ -980,8 +1157,13 @@ def chinese_labels(doc, rep):
             if zh_near or not by_obj or p.getparent() is not doc.element.body or not norm(t[m.end():]):
                 continue
             rep.warn(f"图表题“{t.strip()[:30]}”是英文的：图序、表序已改成中文写法，题名请译成中文")
-        if m and len(norm(t)) <= 120 and t.strip()[-1] not in "。；;" and not xf.has_field(p):
-            xf.replace_span(p, 0, m.end(), f"{zh(m.group(1))}{m.group(2)}　")
+        if m and len(norm(t)) <= 120 and t.strip()[-1] not in "。；;":
+            if xf.has_field(p):                 # 编号是域（Word 的“插入题注”）：只换前面的“Figure ”，编号留着
+                xf.replace_span(p, 0, m.start(2), zh(m.group(1)))
+                _seq_name(p, zh(m.group(1)))
+            else:
+                xf.replace_span(p, 0, m.end(), f"{zh(m.group(1))}{m.group(2)}　")
+            known.add((zh(m.group(1)), m.group(2)))
             n += 1
     if not n:
         return
@@ -989,7 +1171,15 @@ def chinese_labels(doc, rep):
         t = xf.para_text(p)
         if re.search(r"[一-鿿]", t):
             for m in reversed(list(_EN_LABEL.finditer(t))):
-                xf.replace_span(p, m.start(), m.end(), zh(m.group(1)) + m.group(2))
+                if (zh(m.group(1)), m.group(2)) not in known or re.match(r"\s*(?:of|in|from)\b", t[m.end():], re.I) \
+                        or xf.others_label(t, m.start(), m.end(), rep):
+                    continue                        # 本文没有这个图表，或说的是别人的论文（“Table 1 of Chen”）
+                a, z = m.span()
+                while a > 1 and t[a - 1] == " " and re.match(r"[一-鿿，。；：、（]", t[a - 2]):
+                    a -= 1                          # “见 Figure 1 可知”→“见图1可知”
+                while z + 1 < len(t) and t[z] == " " and re.match(r"[一-鿿，。；：、）]", t[z + 1]):
+                    z += 1
+                xf.replace_span(p, a, z, zh(m.group(1)) + m.group(2))
     rep.count("图表题的“Figure 1”“Table 1”改成“图1”“表1”，正文里的引用同步改了", n)
 
 
@@ -1065,7 +1255,9 @@ def main():
     prepare.warn_comments(doc, rep)
     prepare.endnotes_to_footnotes(doc, rep)
     prepare.merge_continued_tables(doc, rep)
+    xf.write_label_numbers(doc, rep)
     chinese_labels(doc, rep)
+    word_labels(doc, rep)
     blocks = detect(doc, extract_blocks(doc), forced)
     if a.outline or not a.output:
         print(outline(blocks))
