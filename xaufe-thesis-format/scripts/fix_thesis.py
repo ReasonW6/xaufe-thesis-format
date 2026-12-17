@@ -10,6 +10,7 @@
 原文件不会被改动。--set 的编号就是 --outline 第一列的编号；可用的 role 见 --list-roles。
 """
 import argparse
+import copy
 import json
 import os
 import re
@@ -46,7 +47,9 @@ EN_META = re.compile(r"^\s*(?:author|tutor|student|adviser|advisor|supervisor|na
 ZH_META = re.compile(r"学生|指导|导师|专业|学院|姓名|班级|学号")
 DATE_LIKE = re.compile(r"\d{4}\s*年|[〇○ΟO零一二三四五六七八九]{4}\s*年|^\d{4}[-./]\d{1,2}")
 REF_TYPE = re.compile(r"\[(?:M|C|G|N|J|D|R|S|P|A|Z|DB|CP|EB)(?:/(?:OL|MT|DK|CD))?\]")
-NOTE_RE = re.compile(r"^(?:附?注[:：]|注\d|说明[:：]|资料来源|数据来源|来源[:：])")
+NOTE_RE = re.compile(r"^(?:附?注[:：]|注[\d一二三四五]|说明[:：]|资料来源|数据来源|来源[:：]|(?:Notes?|Sources?)[:：.])", re.I)
+# 表注的续行、没写“注：”的表注：“***、**、*分别表示……”“括号内为 t 值”
+NOTE_MORE = re.compile(r"^(?:[*＊†‡]|(?:圆|方|小|中)?括号(?:内|中|里)|(?:显著性|稳健|聚类)?标准误|显著性水平|上标|Robust|t-?stat|Standarderror)", re.I)
 
 
 # 参考文献里按语种、类型分组的小标题（“中文文献”“二、外文参考文献”“期刊类：”）
@@ -230,20 +233,28 @@ def mark_plain_code(blocks, feats):
 def mark_pseudo_code(blocks, feats):
     """伪代码（输入、输出、for … do、end for）和 YAML 配置：缩进是内容的一部分，按代码排。"""
     for like, whole in ((xf.pseudo_line, xf.looks_pseudo), (xf.config_line, xf.looks_config)):
-        run = []
+        run, depth, last, pseudo = [], 0, None, whole is xf.looks_pseudo
         for i, (b, f) in enumerate(zip(blocks + [None], feats + [None])):
             if f is not None and f.blank and run and not f.brk_before and not f.brk_after:
                 continue
             if f is not None and b.kind == "p" and f.n and not (f.img or f.math or f.tocish or f.capstyle or f.level or f.plain_code):
                 pad = " " * (xf._direct_indent(b.el) // 120)
                 lines = [pad + x for x in xf.para_lines(b.el) if x.strip()]
-                if all(like(x) for x in lines):
-                    run.append((i, lines))
+                no = re.match(r"\s*(\d{1,2})[\s:：.]", lines[0]) if lines else None
+                ok = all(like(x) for x in lines)
+                # 伪代码里夹着的文字步骤“3 计算 sim(i, j)”：行号接着上一行，或在 for … end for 里面
+                if ok or pseudo and run and len(f.n) <= 60 and f.n[-1] not in "。；" and (
+                        last is not None and no and int(no.group(1)) == last + 1 or depth > 0 and last is None and len(lines) == 1):
+                    run.append((i, lines, ok or bool(no)))
+                    depth = max(0, depth + sum(map(xf.pseudo_depth, lines))) if pseudo else 0
+                    last = int(no.group(1)) if no else None
                     continue
-            if run and whole([x for _, ls in run for x in ls]):
-                for k, _ in run:
+            while run and not run[-1][2]:
+                run.pop()
+            if run and whole([x for _, ls, _ in run for x in ls]):
+                for k, _, _ in run:
                     feats[k].plain_code = True
-            run = []
+            run, depth, last = [], 0, None
 
 
 def cover_title_without_label(blocks, forced):
@@ -374,7 +385,7 @@ def _pattern_level(f, scheme, h1_count):
     n = f.n
     if xf._NUM_IDIOM.match(n) or re.match(r"^\d{1,2}[+＋/]", n):      # “5G技术的发展”“1+X证书”：数字是名称的一部分
         return None
-    if not n or len(n) > 40 or n[-1] in END_PUNCT or f.img or f.math:
+    if not n or len(n) > 40 or n[-1] in END_PUNCT or f.img or f.math or re.match(r"\s*\d", f.text) and xf._PSEUDO_FLOW.match(f.text.strip()):
         return None
     if scheme == "cn_sec":
         # “第一章 / 第一节 / 一、/（一）”：第三级是“一、”，“（一）”是第四级，按规范就是正文
@@ -413,6 +424,8 @@ def _pattern_level(f, scheme, h1_count):
     if m and f.heading_look and int(m.group(1)) == h1_count:
         return 3 if m.group(2) else 2
     m = re.match(r"^(\d{1,2})([、\.．]?)(?=[一-鿿A-Za-z])(?![年月日个种类项%％])", n)
+    if scheme == "chap" and not f.heading_look:
+        return None                     # 各章写成“第一章”的稿子，正文里的“6 ……”不是章
     if m and int(m.group(1)) == h1_count + 1 and len(n) <= 30 and (not m.group(2) or f.heading_look):
         return 1
     return None
@@ -447,7 +460,7 @@ def detect(doc, blocks, forced=None):
     elif cn >= 2 and arabic == 0:
         scheme = "cn"
     else:
-        scheme = "arabic"
+        scheme = "chap" if sum(1 for f in short if re.match(r"^第[%s\d]+章" % CN_NUM, f.n) and (f.level == 1 or f.heading_look)) >= 2 else "arabic"
     has_front = any(("独创性" in f.n and "声明" in f.n and len(f.n) <= 40) or core(f.n) in ("摘要", "目录")
                     or core(f.n).lower() == "abstract"
                     or re.match(r"^[【\[［]?(?:内容)?摘要[】\]］]?[:：]|^[【\[［]?abstract[】\]］]?[:：]", f.n, re.I)
@@ -694,6 +707,8 @@ def detect(doc, blocks, forced=None):
         if pj is not None and (blocks[pj].kind == "tbl" or blocks[pj].role in ("tbl_note", "figure", "fig_caption")
                                or blocks[pj].why.startswith("⚠ 表题")) and NOTE_RE.match(n):
             return "tbl_note", "图表下方的注/来源"
+        if pj is not None and (blocks[pj].role in ("tbl", "tbl_note")) and len(n) <= 120 and NOTE_MORE.match(n):
+            return "tbl_note", "表注的续行"
         if zone == "appendix":
             if pj is not None and blocks[pj].role == "appendix_heading" and blocks[pj].why != "SPLIT_APPX" and (short_line(f, 30) or (
                     len(n) <= 30 and n[-1] not in END_PUNCT and re.search(r"[一-鿿]{2}", n) and nj is not None
@@ -1033,6 +1048,19 @@ def normalize_decl_sign(blocks, rep):
             == "西安财经大学本科毕业论文（设计）独创性及知识产权声明" and norm(heads[0].text) != "西安财经大学":
         xf.set_para_text(heads[0].el, "西安财经大学")          # 标题折成两行的，按学校模板的折法
         xf.set_para_text(heads[1].el, "本科毕业论文（设计）独创性及知识产权声明")
+    elif len(heads) == 1 and norm(heads[0].text).replace("(", "（").replace(")", "）") == "西安财经大学本科毕业论文（设计）独创性及知识产权声明":
+        p = copy.deepcopy(heads[0].el)                        # 写成一行的，二号字放不下，折行的地方不对
+        xf.set_para_text(heads[0].el, "本科毕业论文（设计）独创性及知识产权声明")
+        xf.set_para_text(p, "西安财经大学")
+        heads[0].el.addprevious(p)
+        if heads[0].el.find(W("pPr")) is not None:
+            xf._drop(heads[0].el.find(W("pPr")), "pageBreakBefore", "sectPr")
+        for br in [br for br in heads[0].el.iter(W("br")) if br.get(W("type")) == "page"]:
+            br.getparent().remove(br)
+        nb = xf.Block(p, "p", "decl_title")
+        nb.zone, nb.brk = heads[0].zone, heads[0].brk
+        heads[0].brk = False
+        blocks.insert(blocks.index(heads[0]), nb)
     signs = [b for b in blocks if b.role == "decl_sign"]
     if not signs:
         return

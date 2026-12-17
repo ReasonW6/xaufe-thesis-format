@@ -276,12 +276,31 @@ def standalone_textbox_runs(p):
     return out
 
 
+def _code_in_box(tx):
+    """文本框里贴的是不是程序代码：多半是等宽字体，或各行像代码（见 xufe_format.looks_code）。"""
+    ps = [p for p in tx.iter(W("p")) if norm(para_text(p))]
+    total = mono = 0
+    for p in ps:
+        for r in xf.iter_runs(p):
+            n = len(norm("".join(t.text or "" for t in r.findall(W("t")))))
+            total += n
+            if xf.MONO_FONTS.search(xf.latin_fonts(r.find(W("rPr") + "/" + W("rFonts")))):
+                mono += n
+    lines = [ln for p in ps for ln in xf.para_lines(p) if ln.strip()]
+    return total > 0 and (mono >= 0.6 * total or xf.looks_code([xf.code_score(ln) for ln in lines]))
+
+
 def unwrap_textboxes(doc, blocks, rep):
     """正文部分（封面、声明之外）的单独文本框：像模板说明的删掉；其余把内容放回正文、紧跟在锚定段落之后。
     返回新的 blocks。"""
     xf.compute_zones(blocks)
-    out, deleted, moved, dropped = [], 0, 0, []
+    out, deleted, moved, dropped, spare = [], 0, 0, [], False
     for i, b in enumerate(blocks):
+        if spare and b.kind == "p" and b.role == "blank" and not b.brk and b.el.find(".//" + W("br")) is None \
+                and b.el.find(W("pPr") + "/" + W("sectPr")) is None and not standalone_textbox_runs(b.el):
+            b.el.getparent().remove(b.el)        # 原来给浮动文本框垫位置的空行
+            continue
+        spare = False
         out.append(b)
         if b.kind != "p" or b.zone in ("cover", "decl"):
             continue
@@ -310,6 +329,7 @@ def unwrap_textboxes(doc, blocks, rep):
                 deleted += 1
                 dropped.append(text[:24])
                 continue
+            code = _code_in_box(tx)
             for child in tx:
                 if child.tag not in (W("p"), W("tbl")):
                     continue
@@ -320,12 +340,15 @@ def unwrap_textboxes(doc, blocks, rep):
                 t = para_text(new) if kind == "p" else ""
                 role = "blank" if kind == "p" and not norm(t) else "body" if kind == "p" else "tbl"
                 m = xf.CAPTION_RE.match(t) if kind == "p" else None
-                if m and len(norm(t)) <= 60:
+                if code and kind == "p":
+                    role = "code"
+                elif m and len(norm(t)) <= 60:
                     role = "fig_caption" if m.group(2) == "图" else "tbl_caption"
                 nb = xf.Block(new, kind, role, "文本框内容")
                 nb.zone = b.zone
                 out.append(nb)
             moved += 1
+            spare = True
         # 只剩文本框的空 run 去掉
         for r in list(xf.iter_runs(b.el)):
             if not len([c for c in r if c.tag != W("rPr")]):
