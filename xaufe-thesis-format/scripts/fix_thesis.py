@@ -127,6 +127,7 @@ class Feat:
         self.level = self.size = None
         self.heading_look = False
         self.style = ""
+        self.listed = False         # “……如下：”后面的短列项（mark_colon_lists 判定）
         self.plain_code = False     # 用正文字体贴进来的代码（mark_plain_code 判定）
         if b.kind != "p":
             return
@@ -230,6 +231,24 @@ def mark_plain_code(blocks, feats):
     close()
 
 
+_LAW_ITEM = re.compile(r"^(?:\S{0,24}(?<![\]］]))?《[^》]{2,60}(?:法|法典|条例|规定|办法|解释|通知|意见|决定|准则|细则|标准|规则|公约|协定|纲要|公告|批复)"
+                       r"(?:[（(][^）)]{1,20}[)）])?》|^\S{2,30}(?:法院|法庭)\S{0,20}[（(〔]\d{4}[)）〕]\S{2,20}号")
+
+
+def _next_chapter(feats, start, i, no):
+    """代码后面的“4 实验与分析”是不是章标题：前面的章节正好排到 3，而且它的格式像标题、代码里别的行不像，
+    或者后面（有 4.1 时只看到 4.1 为止）没有别的第 4 章。"""
+    chap = re.compile(r"(\d{1,2})(?:[.．]\d{1,2}){0,2}[\s　、.．]*[一-鿿]")
+    before = next((int(m.group(1)) for x in reversed(feats[:start]) for m in [chap.match(x.n) if len(x.n) <= 40 and not x.tocish else None] if m), 0)
+    if before != no - 1:
+        return False
+    if (feats[i].heading_look or feats[i].brk_before) and not any(x.heading_look for x in feats[start:i]):
+        return True
+    rest = [x for x in feats[i + 1:] if x is not None]
+    rest = rest[:next((k for k, x in enumerate(rest) if re.match(rf"{no}[.．]1(?!\d)", x.n)), len(rest))]
+    return not any(re.match(rf"{no}[\s　、.．]*[一-鿿]", x.n) and len(x.n) <= 40 for x in rest)
+
+
 def mark_pseudo_code(blocks, feats):
     """伪代码（输入、输出、for … do、end for）和 YAML 配置：缩进是内容的一部分，按代码排。"""
     for like, whole in ((xf.pseudo_line, xf.looks_pseudo), (xf.config_line, xf.looks_config)):
@@ -243,6 +262,8 @@ def mark_pseudo_code(blocks, feats):
                 no = re.match(r"\s*(\d{1,2})[\s:：.]", lines[0]) if lines else None
                 ok = all(like(x) for x in lines)
                 # 伪代码里夹着的文字步骤“3 计算 sim(i, j)”：行号接着上一行，或在 for … end for 里面
+                if not ok and no and depth == 0 and run and _next_chapter(feats, run[0][0], i, int(no.group(1))):
+                    no, last = None, 0               # 恰好接着行号的下一章标题“4 实验与分析”
                 if ok or pseudo and run and len(f.n) <= 60 and f.n[-1] not in "。；" and (
                         last is not None and no and int(no.group(1)) == last + 1 or depth > 0 and last is None and len(lines) == 1):
                     run.append((i, lines, ok or bool(no)))
@@ -381,8 +402,33 @@ def date_line(n):
 _APPX_SENTENCE = re.compile(r"^(?:给出|列出|列举|提供|展示|呈现|包括|包含|收录|记录|汇总|介绍|说明了|描述了|报告了|是|为|即|中|里|内|的|所|见|和|与|及|以及|则|还|也|主要|详细|[、，,）)])")
 
 
+_LIST_FORM = [re.compile(x) for x in (r"^[（(]([一二三四五六七八九十]{1,3})[)）]", r"^([一二三四五六七八九十]{1,3})、", r"^(\d{1,2})[\.．、](?!\d)",
+                                      r"^[（(](\d{1,2})[)）]", r"^(\d{1,2})[)）]")]
+
+
+def mark_colon_lists(blocks, feats):
+    """“主要考虑以下因素：”下面一连几行“（一）……（二）……”，中间没有别的内容：是列项，不是标题。"""
+    rows = [(b, f) for b, f in zip(blocks, feats) if not (b.kind == "p" and f.blank)]
+    for k, (b, f) in enumerate(rows[:-2]):
+        if b.kind != "p" or not f.n or f.n[-1] not in ":：" or f.level or len(f.n) < 8:
+            continue
+        for rx in _LIST_FORM:
+            run = []
+            for b2, f2 in rows[k + 1:]:
+                m = rx.match(f2.n or "") if b2.kind == "p" else None
+                if not m or f2.level or f2.heading_look or len(f2.n) > 40 or xf.cn_int(m.group(1)) != len(run) + 1:
+                    break
+                run.append(f2)
+            if len(run) >= 2:
+                for x in run:
+                    x.listed = True
+                break
+
+
 def _pattern_level(f, scheme, h1_count):
     n = f.n
+    if f.listed:
+        return None
     if xf._NUM_IDIOM.match(n) or re.match(r"^\d{1,2}[+＋/]", n):      # “5G技术的发展”“1+X证书”：数字是名称的一部分
         return None
     if not n or len(n) > 40 or n[-1] in END_PUNCT or f.img or f.math or re.match(r"\s*\d", f.text) and xf._PSEUDO_FLOW.match(f.text.strip()):
@@ -410,14 +456,14 @@ def _pattern_level(f, scheme, h1_count):
             return 1
         if re.match(r"^[（(][%s]+[)）]" % CN_NUM, n) and (f.heading_look or len(n) <= 25):
             return 2
-        if re.match(r"^\d{1,2}[\.．、](?!\d)", n) and f.heading_look:
+        if re.match(r"^\d{1,2}[\.．、](?!\d(?!\d{3}年|\d?世纪))", n) and f.heading_look:        # “1.1994年《劳动法》的出台”
             return 3
         return None
     if re.match(r"^第[%s\d]+章" % CN_NUM, n):
         return 1
     if re.match(r"^\d{1,2}[\.．]\d{1,2}[\.．]\d{1,2}[\.．]?(?![\.．\d])", n):
         return 3
-    m = re.match(r"^(\d{1,2})[\.．]\d{1,2}[\.．]?(?![\.．\d%％])", n)
+    m = re.match(r"^(\d{1,2})[\.．]\d{1,2}[\.．]?(?![\.．\d%％]|世纪)", n)
     if m and (h1_count == 0 or int(m.group(1)) == h1_count):
         return 2
     m = re.match(r"^(\d{1,2})[-－—–]\d{1,2}([-－—–]\d{1,2})?(?=[一-鿿A-Za-z])(?![年月日个种类项岁人次天周倍至到])", n)   # “1-1 研究背景”
@@ -441,13 +487,14 @@ def detect(doc, blocks, forced=None):
     feats = [Feat(b, st) for b in blocks]
     mark_plain_code(blocks, feats)
     mark_pseudo_code(blocks, feats)
+    mark_colon_lists(blocks, feats)
     toc_span = _toc_field_span(blocks, feats)
 
     toc_span |= _typed_toc(blocks, feats)
 
     short = [f for k, f in enumerate(feats) if k not in toc_span and f.n and len(f.n) <= 40 and f.n[-1] not in END_PUNCT]
     cn = sum(1 for f in short if re.match(r"^[%s]+、" % CN_NUM, f.n))
-    arabic = sum(1 for f in short if re.match(r"^\d{1,2}[\.．]\d{1,2}(?!\d)", f.n))
+    arabic = sum(1 for f in short if re.match(r"^\d{1,2}[\.．]\d{1,2}(?!\d|世纪)", f.n))
     chap = sum(1 for f in short if re.match(r"^第[%s\d]+章" % CN_NUM, f.n))
     # “第一节”：手打的，或套了二级标题样式、编号由 Word 自动生成（文字里没有“一、”）的
     sec = any(re.match(r"^第[%s\d]+节" % CN_NUM, f.n) and f.heading_look for f in short) or chap + sum(
@@ -605,7 +652,7 @@ def detect(doc, blocks, forced=None):
                 return "cover_info", "封面信息行"
             return "cover", ""
         if zone == "decl":
-            if len(n) <= 30 and re.search(r"签名|专业[:：]|学号[:：]|年.{0,6}月.{0,6}日|日期", n):
+            if len(re.sub(r"[_＿]", "", n)) <= 30 and re.search(r"签名|专业[:：]|学号[:：]|年.{0,6}月.{0,6}日|日期", n):
                 return "decl_sign", "签名/日期行"
             return "decl_body", ""
         if zone == "zh_abs":
@@ -645,6 +692,9 @@ def detect(doc, blocks, forced=None):
                     and re.search(r"[,，:：(（/-]$|[A-Za-z\u4e00-\u9fff]$", feats[pj].n) and not re.match(r"^[（(｛{【]", n)
                     and re.match(r"^[\d(（,，:：A-Za-z\u4e00-\u9fff]", n) and not REF_TYPE.search(feats[pj].text)):
                 return "ref_item", "MERGE_REF"
+            # 单列在最后、没有编号的法律法规、判决书：也是参考文献，接着编号
+            if not has_no and _LAW_ITEM.match(n):
+                return "ref_item", "法律法规、判决书（原稿没有序号）"
             # 文献列表里夹着的说明文字（括号括起来的提示，或别的条目都有序号、它没有序号也没有 [J][M] 等类型标志）
             if not xf.REF_NUM.match(f.text) and not REF_TYPE.search(f.text) and (
                     re.match(r"^[（(｛{【]", n) or any(x.role == "ref_item" and xf.REF_NUM.match(x.text)
@@ -707,7 +757,9 @@ def detect(doc, blocks, forced=None):
         if pj is not None and (blocks[pj].kind == "tbl" or blocks[pj].role in ("tbl_note", "figure", "fig_caption")
                                or blocks[pj].why.startswith("⚠ 表题")) and NOTE_RE.match(n):
             return "tbl_note", "图表下方的注/来源"
-        if pj is not None and (blocks[pj].role in ("tbl", "tbl_note")) and len(n) <= 120 and NOTE_MORE.match(n):
+        if pj is not None and (blocks[pj].role in ("tbl", "tbl_note")) and len(n) <= 120 and NOTE_MORE.match(n) and (
+                blocks[pj].role == "tbl_note" or n[0] in "*＊†‡" or (f.size or 12) < 12
+                or len(n) <= 40 and not re.search(r"[图表]\d|下文|本文|采用|可见|可以看出|结果", n)):       # 表格下面的正文“标准误的计算采用……”不算
             return "tbl_note", "表注的续行"
         if zone == "appendix":
             if pj is not None and blocks[pj].role == "appendix_heading" and blocks[pj].why != "SPLIT_APPX" and (short_line(f, 30) or (
@@ -777,7 +829,7 @@ _WHY_TEXT = {"STRIP_ZH": "去掉段首“摘要”标签", "STRIP_EN": "去掉�
              "⚠REFHEAD": "⚠ 参考文献里的分组小标题，不编号（重排条目时去掉）", "MERGE_REF": "上一条文献的后半段，并回去"}
 
 
-_HEADINGISH = re.compile(r"^(?:第[%s\d]+[章节]|[%s]+、|[（(][%s]+[)）]|\d{1,2}(?:[\.．]\d{1,2}){0,2}[\.．、]?(?![\d)）]))\s*\S"
+_HEADINGISH = re.compile(r"^(?:第[%s\d]+[章节]|[%s]+、|[（(][%s]+[)）]|\d{1,2}(?:[\.．]\d{1,2}){0,2}[\.．、]?(?![\d)）])|\d{1,2}[\.．、](?=(?:1[89]|20)\d\d年|\d{1,2}世纪))\s*\S"
                         % (CN_NUM, CN_NUM, CN_NUM))
 
 
@@ -1050,6 +1102,9 @@ def normalize_decl_sign(blocks, rep):
         xf.set_para_text(heads[1].el, "本科毕业论文（设计）独创性及知识产权声明")
     elif len(heads) == 1 and norm(heads[0].text).replace("(", "（").replace(")", "）") == "西安财经大学本科毕业论文（设计）独创性及知识产权声明":
         p = copy.deepcopy(heads[0].el)                        # 写成一行的，二号字放不下，折行的地方不对
+        for x in (p, heads[0].el):                            # 用软回车折成两行的：拆成两段后软回车不留
+            for br in [br for br in x.iter(W("br")) if br.get(W("type")) in (None, "textWrapping")]:
+                br.getparent().remove(br)
         xf.set_para_text(heads[0].el, "本科毕业论文（设计）独创性及知识产权声明")
         xf.set_para_text(p, "西安财经大学")
         heads[0].el.addprevious(p)
@@ -1305,6 +1360,8 @@ def main():
     blocks = xf.format_document(doc, blocks, rep, renumber=not a.keep_heading_numbers,
                                 reorder_refs=not a.keep_ref_order)
     xf.italic_variables(blocks, rep)
+    if _deps.busy(a.output):
+        sys.exit(_deps.busy(a.output))
     os.makedirs(os.path.dirname(os.path.abspath(a.output)), exist_ok=True)
     doc.save(a.output)
     report_path = a.report or os.path.splitext(a.output)[0] + "_格式报告.md"

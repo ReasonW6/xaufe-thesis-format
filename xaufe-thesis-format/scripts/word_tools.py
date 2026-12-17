@@ -114,8 +114,8 @@ try {
       $lastPage = $t.Range.Characters.Last.Information(3)
       if ($lastPage -le $firstPage) { continue }
       $split = 0
-      foreach ($c in $t.Range.Cells) {
-        if ($c.RowIndex -gt 1 -and $c.ColumnIndex -eq 1 -and $c.Range.Information(3) -gt $firstPage) { $split = $c.RowIndex; break }
+      foreach ($c in $t.Range.Cells) {   # 第一列纵向合并时，合并区域后面的行在第 1 列没有单元格，所以各列都看
+        if ($c.RowIndex -gt 1 -and $c.Range.Information(3) -gt $firstPage) { $split = $c.RowIndex; break }
       }
       if ($split -gt 0) { "TBLSPLIT " + $ti + " " + $split + " " + $t.Rows.Count }
     }
@@ -547,7 +547,7 @@ def _split_tables(doc, splits):
     下半部分重复表头、上方加“续表N”（段前分页，紧跟表格）。返回实际拆开的个数和没法拆的说明。"""
     import copy
     from docx.oxml import OxmlElement
-    from xufe_format import (W, CAPTION_RE, _find_style, make_run, norm, para_text, reset_ppr, set_ppr)
+    from xufe_format import (W, CAPTION_RE, _find_style, make_run, norm, para_text, reset_ppr, set_ppr, split_merged_cells)
     tables = _body_tables(doc)
     def rest_of(tbl):
         """上一轮已经拆出去的下半部分：(续表题和单位等段落, 表格)；后面不是续表时返回 None。"""
@@ -585,6 +585,9 @@ def _split_tables(doc, splits):
             return any(v.get(W("val")) in (None, "continue") for v in tr.iter(W("vMerge")))
         while k > len(header) and continues(rows[k]):
             k -= 1
+        if row - 1 - k > 5 or k <= len(header) < row - 1:     # 合并的一组太长（退回去会空出半页，或一行都不剩）：就在这里拆，续表里把合并的文字再写一遍
+            k = row - 1
+            split_merged_cells(rows, k)
         # 表题：往上找最近的“表N …”
         num, prev, unit = None, tbl.getprevious(), None
         for _ in range(4):
@@ -703,6 +706,9 @@ def _render_pdf(pdf, outdir, pages):
 
 def refresh(a):
     from docx import Document
+    for path in (a.docx, a.pdf):
+        if _deps.busy(path):
+            sys.exit(_deps.busy(path))
     doc = Document(a.docx)
     if not a.no_continued and _unsplit_tables(doc):
         doc.save(a.docx)

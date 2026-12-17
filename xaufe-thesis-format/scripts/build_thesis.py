@@ -722,6 +722,8 @@ def main():
     a = ap.parse_args()
     b = Builder(a.input)
     b.build()
+    if _deps.busy(a.output):
+        sys.exit(_deps.busy(a.output))
     os.makedirs(os.path.dirname(os.path.abspath(a.output)), exist_ok=True)
     b.doc.save(a.output)
     report = b.rep.to_markdown("论文生成报告")

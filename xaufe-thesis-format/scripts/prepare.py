@@ -210,6 +210,11 @@ def endnotes_to_footnotes(doc, rep):
             fn.set(W("id"), str(next_id))
             for child in src:
                 fn.append(copy.deepcopy(child))
+            for e in fn.iter():                    # 超链接、图片引用的关系记在 endnotes 那边，跟着搬过来，不然 Word 打不开
+                for k, v in e.attrib.items():
+                    if isinstance(k, str) and k.startswith("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}") and v in end_part.rels:
+                        rel = end_part.rels[v]
+                        e.set(k, fpart.relate_to(rel.target_ref if rel.is_external else rel.target_part, rel.reltype, rel.is_external))
             for er in list(fn.iter(W("endnoteRef"))):
                 fr = etree.Element(W("footnoteRef"))
                 er.getparent().replace(er, fr)

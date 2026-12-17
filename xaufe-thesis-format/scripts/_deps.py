@@ -25,6 +25,16 @@ def find():
     return next((p for p in candidates() if os.path.isdir(p)), None)
 
 
+def busy(path):
+    """文件写不进去（正在 Word、PDF 阅读器里打开着）时返回要告诉用户的话，否则返回空。"""
+    try:
+        if path and os.path.exists(path):
+            open(path, "r+b").close()
+        return ""
+    except OSError:
+        return f"{path} 写不进去，多半正在 Word 或 PDF 阅读器里打开着：请先关掉它再运行，或换一个输出文件名"
+
+
 _found = find()
 if _found and _found not in sys.path:
     sys.path.append(_found)
