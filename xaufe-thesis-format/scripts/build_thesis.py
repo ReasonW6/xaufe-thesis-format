@@ -39,84 +39,65 @@ HALF_ALNUM = str.maketrans({chr(c): chr(c - 0xFEE0) for c in
                            [*range(0xFF10, 0xFF1A), *range(0xFF21, 0xFF3B), *range(0xFF41, 0xFF5B)]})
 # 行内 HTML：只支持 <sup> <sub>；<br> 去掉，其他标记原样输出并提示
 HTML_BR = re.compile(r"<br\s*/?>", re.I)
-IMAGE = re.compile(r"!\[(.*?)\]\((.+?)\)(?:\{\s*width\s*=\s*([\d.]+)\s*cm\s*\})?")
+IMAGE = re.compile(r"!\[(.*?)\]\((.+?)\)(?:\{([^{}]*)\})?")
+WIDTH = re.compile(r"width\s*[=:：]\s*[\"']?([\d.]+)\s*(cm|mm|in|pt|px|%|厘米|毫米)?", re.I)
 HTML_TAG = re.compile(r"</?([A-Za-z][A-Za-z0-9]*)\b[^<>]*>")
 
 # 行内公式 $…$、斜体 *K* 前面只排除英文字母数字（中文习惯不留空格：“其中$x$为…”“前*K*个”；
 # 用 \w 会把汉字也排除掉，“前*K*个”就不认了）
-TOKEN = re.compile(r"(\*\*.+?\*\*|(?<![\*A-Za-z0-9_])\*[^*\s](?:[^*]*[^*\s])?\*(?!\*)|<sup>.+?</sup>|<sub>.+?</sub>"
-                   r"|\[\^[^\]]+\]|(?<![\\$A-Za-z0-9])\$(?=\S)(?:\\\$|[^$\n])+?(?<=\S)\$(?![A-Za-z0-9$]))")
-# 转义的方括号 \[ \]：输出普通方括号，不当文献引用（如数值区间 \[1,2\]）
+_MATH = r"(?<![\\$A-Za-z0-9])\$(?=\S)(?:\\\$|[^$\n])+?(?<=[^\s\\])\$(?![A-Za-z0-9$])"
+# 星号：开头的后面、结尾的前面不能是空格、逗号、顿号，里面不能是“p<0.01”——“***p<0.01，**p<0.05”“***、**、*”是显著性标记
+_OPEN, _CLOSE = r"(?![\s、，,；;。*]|\s*[pP]\s*[<＜≤=])", r"(?<![\s、，,；;\\])"
+TOKEN = re.compile(r"(`[^`\n]+`|(?<![\\*])\*\*\*" + _OPEN + r".+?" + _CLOSE + r"\*\*\*(?!\*)|(?<![\\*])\*\*" + _OPEN + r".+?" + _CLOSE
+                   + r"\*\*(?!\*)|(?<![\\*A-Za-z0-9_])\*" + _OPEN + r"(?:[^*]*" + _CLOSE + r")\*(?!\*)"
+                   r"|<sup>.+?</sup>|<sub>.+?</sub>|\[\^[^\]]+\]|" + _MATH + ")")
+MATH = re.compile(_MATH)
+CELL = re.compile(r"`[^`\n]+`|" + _MATH + r"|\\\||\|")        # 表格行里：代码、公式里的竖线和 \| 不是分隔符
+# 转义的方括号 \[ \]：输出普通方括号，不当文献引用（如数值区间 \[1,2\]）；\* \$ \` \# \_ \| \< 输出符号本身
 ESCAPED_BRACKET = re.compile(r"\\([\[\]])")
-# 负数的负号：前面不是字母、数字、右括号（排除“2019-05”“A-1”“f(x)-1”这类连字符和减号），后面紧跟数字。
-# 改成减号“−”，后面加 Word 的“无宽度不间断”字符（U+200D），Word 就不会在负号后面断行（“[−”留在行尾）
-NEG_NUMBER = re.compile(r"(?<![A-Za-z0-9_.)\]）}\u2212-])[-\u2212](?=\d)")
-NO_BREAK = "\u200d"
+ESCAPED = re.compile(r"\\([*$`#_|<>~\\])")
+NEG_NUMBER, NO_BREAK = xf.NEG_NUMBER, xf.NO_BREAK       # 负数的负号
 # 围栏代码块：``` 或 ~~~ 开头（可带语言名），到同样的围栏结束
 FENCE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
-CODE_FONT, CODE_SIZE = "Consolas", 10.5    # 代码：等宽字体，五号
 FIG_TOLERANCE = 0.10                       # 插入宽度与图片原生宽度相差超过 10% 时提醒
 
 
-# ── 表格列宽 ──
-# python-docx 建的表各列等宽、总宽 6 英寸（比版心窄），长短不一的列容易把短列撑空、长列挤成好几行。
-# 这里按内容估列宽（五号字，字宽见 xufe_format.text_width；单元格左右边距共 216 缇），表格占满版心：
-# 放得下时各列按单行所需宽度比例分配；放不下时找最少的折行数 k，使每列都能折成 k 行以内，剩下的宽度按需要分配。
-CELL_PAD = xf.CELL_MARGIN + 40
-_MARKUP = re.compile(r"\*\*|(?<![A-Za-z0-9_])\*|\$|\\(?=[\[\]])|</?su[pb]>")
-_CJK = "\u2e80-\u9fff\u3000-\u303f\uff00-\uffef"
-_PIECE = re.compile(rf"[{_CJK}]|\s+|[^\s{_CJK}]+")   # 汉字逐字可断，空格处可断，连续的西文不断开
-_text_width = xf.text_width
+# 单元格里不占宽度的 Markdown 标记：估列宽时去掉
+_MARKUP = re.compile(r"\*\*|(?<![A-Za-z0-9_])\*|\$|`|\\(?=[\[\]])|</?su[pb]>|\[\^[^\]]+\]")
 
 
-def _lines(text, width):
-    """文字在宽 width（缇）的单元格里折成几行。"""
-    n, cur = 1, 0
-    for piece in _PIECE.findall(text):
-        w = _text_width(piece)
-        if cur and cur + w > width and not piece.isspace():
-            n, cur = n + 1, w
+def cell_text(piece):
+    """单元格文字排出来的样子（估列宽用）：公式按转换后的样子算，不按 LaTeX 源码的字数。"""
+    def flat(m):
+        try:
+            return omml.flat_text(omml.latex_to_omath(m.group(0)[1:-1], []))
+        except omml.LatexError:
+            return m.group(0)
+    return _MARKUP.sub("", MATH.sub(flat, piece))
+
+
+def split_row(ln):
+    """表格的一行切成单元格。竖线写成 \\|，或写在 $公式$、`代码` 里的，不当分隔符。"""
+    s, cells, cur, pos = ln.strip(), [], "", 0
+    if s.startswith("|"):
+        s = s[1:]
+    for m in CELL.finditer(s):
+        cur += s[pos:m.start()]
+        pos = m.end()
+        if m.group(0) == "|":
+            cells.append(cur.strip())
+            cur = ""
         else:
-            cur += w
-    return n
+            cur += "|" if m.group(0) == "\\|" else m.group(0)
+    cur += s[pos:]
+    return cells + [cur.strip()] if cur.strip() else cells
 
 
-def _fit(texts, k, lo, hi):
-    """让 texts 里每段文字都折成不超过 k 行所需的最小宽度（hi 一定够用）。"""
-    while hi - lo > 20:
-        mid = (lo + hi) // 2
-        if all(_lines(t, mid) <= k for t in texts):
-            hi = mid
-        else:
-            lo = mid
-    return hi
-
-
-def column_widths(rows, ncols, total=None):
-    total = total or xf.TEXT_WIDTH
-    # 单元格里用 <br> 换行的，每一行分开算宽度
-    cols = [[_MARKUP.sub("", piece) for row in rows for piece in HTML_BR.split(row[k] if k < len(row) else "")]
+def column_widths(rows, ncols):
+    """按内容估各列宽度（算法见 xufe_format.column_widths）。单元格里用 <br> 换行的，每一行分开算。"""
+    cols = [[[cell_text(piece) for piece in HTML_BR.split(row[k] if k < len(row) else "")] for row in rows]
             for k in range(ncols)]
-    want = [max(_text_width(t) for t in c) + CELL_PAD for c in cols]
-    need = [max([_text_width(p) for t in c for p in _PIECE.findall(t) if not p.isspace()], default=0) + CELL_PAD
-            for c in cols]
-    if sum(want) <= total:
-        return [int(w * total / sum(want)) for w in want]
-    if sum(need) >= total:
-        return [int(w * total / sum(need)) for w in need]
-    width = need
-    for k in range(2, 10):
-        trial = [_fit(c, k, n - CELL_PAD, w - CELL_PAD) + CELL_PAD for c, n, w in zip(cols, need, want)]
-        if sum(trial) <= total:
-            width = trial
-            break
-    width = list(width)
-    # 余下的宽度先给差得最少的列，补到一行放得下；剩下的再按差额分给还要折行的列
-    for j in sorted(range(ncols), key=lambda j: want[j] - width[j]):
-        if want[j] - width[j] <= total - sum(width):
-            width[j] = want[j]
-    spare, extra = total - sum(width), [w - x for w, x in zip(want, width)]
-    return [int(x + spare * e / sum(extra)) for x, e in zip(width, extra)]
+    return xf.column_widths([sum(c, []) for c in cols], [c[0] for c in cols] if len(rows) > 1 else None)
 
 
 # 表题与表格之间的单位行：“单位：万元”“（单位：%）”
@@ -236,6 +217,7 @@ class Builder:
             self.rep.count("全角数字、字母改为半角（规范：数字和西文用 Times New Roman）",
                            sum(a != b for a, b in zip(text, half)))
             text = half
+        text = ESCAPED.sub(r"\1", text)
         text, n = NEG_NUMBER.subn("\u2212" + NO_BREAK, text)
         if n:
             self.rep.count("负数的负号改为减号“−”并与数字连排（避免在负号后断行）", n)
@@ -243,7 +225,7 @@ class Builder:
         for m in ESCAPED_BRACKET.finditer(text):
             if m.start() > pos:
                 p.append(xf.make_run(text[pos:m.start()], **fmt))
-            p.append(xf.make_run(m.group(1), vert="baseline", **fmt))
+            p.append(xf.make_run(m.group(1), **{"vert": "baseline", **fmt}))
             pos = m.end()
         if pos < len(text):
             p.append(xf.make_run(text[pos:], **fmt))
@@ -256,32 +238,47 @@ class Builder:
             if tag.lower() not in ("sup", "sub"):
                 self.rep.warn(f"正文里有不支持的 HTML 标记 <{tag}>，原样输出了（行内只支持 <sup> <sub>，"
                               "加粗、斜体用 **…** 和 *…*）")
+        self.marks(p, text)
+
+    def marks(self, p, text, **fmt):
+        """行内标记，可以嵌套（***粗斜***、**含 *斜体* 的粗体**、x<sub>*i*</sub>）。"""
         pos = 0
         for m in TOKEN.finditer(text):
-            if m.start() > pos:
-                self.plain(p, text[pos:m.start()])
             tok = m.group(0)
-            if tok.startswith("**"):
-                self.plain(p, tok[2:-2], bold=True)
+            # 两个美元符号之间夹着没放进 \\text{} 的汉字：是金额（“涨到$200，另有 US$”），不是公式
+            if tok.startswith("$") and re.search(r"[\u4e00-\u9fff，。；、]", re.sub(r"\\(?:text|mathrm|textrm|mbox)\s*\{[^{}]*\}", "", tok)):
+                continue
+            if m.start() > pos:
+                self.plain(p, text[pos:m.start()], **fmt)
+            if tok.startswith("`"):            # 行内代码：规范没有另定字体，去掉反引号、按正文字体排
+                p.append(xf.make_run(tok[1:-1], **fmt))
+            elif tok.startswith("***"):
+                self.marks(p, tok[3:-3], **{**fmt, "bold": True, "italic": True})
+            elif tok.startswith("**"):
+                self.marks(p, tok[2:-2], **{**fmt, "bold": True})
             elif tok.startswith("[^"):
                 note = self.footnotes.get(tok[2:-1])
                 if note:
-                    xf.add_footnote(self.doc, p, note)
+                    box = OxmlElement("w:p")
+                    self.marks(box, re.sub(r"\[\^[^\]]+\]", "", note))
+                    xf.add_footnote(self.doc, p, list(box))
                     self.used_notes.add(tok[2:-1])
                 else:
                     p.append(xf.make_run(tok))
                     self.rep.warn(f"脚注 {tok} 没有定义，原样留在了正文里：在任意位置单独一行写“{tok}: 脚注文字”")
             elif tok.startswith("$"):
                 self.inline_math(p, tok[1:-1])
+                if fmt.get("bold") and p[-1].tag == omml.M("oMath"):
+                    xf.bold_math(p[-1])
             elif tok.startswith("<sup>"):
-                p.append(xf.make_run(tok[5:-6], vert="superscript"))
+                self.marks(p, tok[5:-6], **{**fmt, "vert": "superscript"})
             elif tok.startswith("<sub>"):
-                p.append(xf.make_run(tok[5:-6], vert="subscript"))
+                self.marks(p, tok[5:-6], **{**fmt, "vert": "subscript"})
             else:
-                self.plain(p, tok[1:-1], italic=True)
+                self.marks(p, tok[1:-1], **{**fmt, "italic": True})
             pos = m.end()
         if pos < len(text):
-            self.plain(p, text[pos:])
+            self.plain(p, text[pos:], **fmt)
 
     def inline_math(self, p, src):
         """正文里的行内公式 $…$ → Word 公式。"""
@@ -322,6 +319,8 @@ class Builder:
         self.fig += 1
         prefix = f"附录{self.appendix_no}" if self.appendix_no else ""
         label = f"{prefix}图{self.fig}"
+        if not caption:
+            self.rep.warn(f"{label} 没有图题（写在 ![图题](图片) 的方括号里；规范要求图有图序和图题）")
         missing = [path for path, _ in images
                    if not os.path.exists(path if os.path.isabs(path) else os.path.join(self.base, path))]
         for path in missing:
@@ -347,7 +346,7 @@ class Builder:
                     sh.height, sh.width = int(sh.height * f), int(sh.width * f)
             for full, sh, _ in shapes:
                 self.check_figure_size(label, full, sh.width / 360000)
-        self.para("fig_caption", f"{label} {caption}".rstrip(), inline=False)
+        self.para("fig_caption", f"{label} {caption}".rstrip())
 
     def figure_row(self, spec):
         """spec：[(图题, 路径, 宽度cm 或 None)]。几张图左右并排、各自有图题：放进无框线表格（xf.figure_table），
@@ -360,7 +359,7 @@ class Builder:
             return
         tbl, pics, caps = xf.figure_table(len(spec))
         self.add(tbl, "tbl", "fig_tbl")
-        room = Twips(xf.TEXT_WIDTH // len(spec) - 2 * xf.CELL_MARGIN)
+        room = Twips(xf.TEXT_WIDTH // len(spec) - xf.CELL_MARGIN)
         prefix = f"附录{self.appendix_no}" if self.appendix_no else ""
         for (caption, path, width), pic, cap in zip(spec, pics, caps):
             self.fig += 1
@@ -371,7 +370,7 @@ class Builder:
             if shape.width > room:
                 shape.height, shape.width = int(shape.height * room / shape.width), room
             self.check_figure_size(label, full, shape.width / 360000)
-            cap.append(xf.make_run(f"{label} {caption}".rstrip()))
+            self.inline(cap, f"{label} {caption}".rstrip())
 
     def check_figure_size(self, label, path, inserted_cm):
         """规范要求图中文字五号：图要按原尺寸插入，纸面字号才等于出图时设的字号。
@@ -388,44 +387,29 @@ class Builder:
                       "或把 {width=} 改成原生宽度；截图之类没法重画的可以忽略")
 
     def code_block(self, code):
-        """围栏代码块：每行一段，等宽字体原样输出（缩进、空格照留），不解析标题、公式、引用和行内标记。
-        role 为 other：格式引擎原样保留，自检按等宽字体认出是代码、不按正文查。"""
+        """围栏代码块：每行一段，原样输出（缩进、空格照留），不解析标题、公式、引用和行内标记。
+        role 为 code，字体行距由格式引擎统一设。"""
         if not code:
             return
-        keep_together = len(code) <= 25    # 短代码不跨页断开（长的允许跨页）
-        for k, text in enumerate(code):
+        for text in code:
             p = OxmlElement("w:p")
-            if keep_together and k < len(code) - 1:
-                xf.set_ppr(p, "keepNext")
-            xf.set_ppr(p, "snapToGrid", val=0)
-            xf.set_ppr(p, "spacing", before=120 if k == 0 else 0, after=120 if k == len(code) - 1 else 0,
-                       line=240, lineRule="auto")
-            xf.set_ppr(p, "ind", left=0, right=0, firstLine=0)
-            xf.set_ppr(p, "jc", val="left")
-            mark = OxmlElement("w:rPr")    # 段落标记也用代码字号，空行和代码行一样高
-            p.find(W("pPr")).append(mark)
-            for rPr in (mark,) if not text else (mark, None):
-                if rPr is None:
-                    r = xf.make_run(text, cjk_hint=False)
-                    rPr = OxmlElement("w:rPr")
-                    r.insert(0, rPr)
-                    p.append(r)
-                xf._set_child(rPr, "rFonts", xf.RPR_ORDER, ascii=CODE_FONT, hAnsi=CODE_FONT, cs=CODE_FONT,
-                              eastAsia=xf.SONG)
-                xf._set_child(rPr, "sz", xf.RPR_ORDER, val=int(CODE_SIZE * 2))
-                xf._set_child(rPr, "szCs", xf.RPR_ORDER, val=int(CODE_SIZE * 2))
-            self.add(p, "p", "other")
-        self.rep.count("代码块按等宽字体（Consolas 五号）原样输出，不套正文格式")
+            if text:
+                p.append(xf.make_run(text, cjk_hint=False))
+            self.add(p, "p", "code")
 
     def table(self, caption, rows, unit=None):
         self.tbl += 1
         prefix = f"附录{self.appendix_no}" if self.appendix_no else ""
-        self.para("tbl_caption", f"{prefix}表{self.tbl} {caption or ''}".rstrip(), inline=False)
+        self.para("tbl_caption", f"{prefix}表{self.tbl} {caption or ''}".rstrip())
         if unit:
             self.para("tbl_unit", unit)   # 排版时去掉“单位”二字、靠右
         if not caption:
             self.rep.warn(f"表{self.tbl} 没有表题（在表格上一行写“表：表题”）")
         ncols = max(len(r) for r in rows)
+        odd = [k for k, r in enumerate(rows[1:], 1) if len(r) != len(rows[0])]
+        if odd:
+            self.rep.warn(f"表{self.tbl} 第 {'、'.join(map(str, odd[:6]))} 行的格数和表头（{len(rows[0])} 格）不一样，缺的按空格子补上了，请核对"
+                          "（单元格里的竖线要写成 \\|）")
         tbl = self.doc.add_table(rows=len(rows), cols=ncols)
         self.body.find(W("sectPr")).addprevious(tbl._tbl)
         self.blocks.append(xf.Block(tbl._tbl, "tbl", "tbl"))
@@ -486,12 +470,91 @@ class Builder:
                 rest.append(ln)
         self.lines = rest
 
+    def image_width(self, g):
+        """![…](…){width=…} 里的宽度，厘米；没写或认不出时返回 None（按原生宽度插入）。"""
+        if not g.group(3):
+            return None
+        m = WIDTH.search(g.group(3))
+        n = float(m.group(1)) if m and re.fullmatch(r"\d*\.?\d+|\d+\.", m.group(1)) else 0
+        unit = (m.group(2) or "cm").lower() if m else ""
+        cm = n * {"cm": 1, "厘米": 1, "mm": 0.1, "毫米": 0.1, "in": 2.54, "pt": 2.54 / 72, "px": 2.54 / 96, "%": xf.TEXT_WIDTH / 567 / 100}.get(unit, 0)
+        if not 0.5 <= cm <= 60:
+            self.rep.warn(f"图片“{g.group(1)[:16] or g.group(2)}”的宽度 {{{g.group(3)}}} 没认出来，按图片的原生宽度插入；写法是 {{width=12cm}}")
+            return None
+        return cm
+
+    def clean_markdown(self):
+        """正文用不到的 Markdown 写法：注释、分隔线去掉，引用块的 >、链接的网址标记去掉，标题漏写的空格补上；代码块里的不动。"""
+        out, fence, notes = [], None, {}
+        text = "\n".join(self.lines)
+        if "<!--" in text and not FENCE.search(text):
+            text, n = re.subn(r"<!--.*?-->", "", text, flags=re.S)
+            if n:
+                notes["HTML 注释去掉了"] = n
+        for ln in text.split("\n"):
+            if fence:
+                fence = None if closes_fence(ln, fence) else fence
+                out.append(ln)
+                continue
+            fence = open_fence(ln)
+            if fence:
+                out.append(ln)
+                continue
+            if re.fullmatch(r"\s*(?:-{3,}|\*{3,}|_{3,})\s*", ln):
+                notes["分隔线（---）去掉了"] = notes.get("分隔线（---）去掉了", 0) + 1
+                continue
+            m = re.match(r"^\s*(#{1,6})(?=[\u4e00-\u9fff\dA-Z])", ln)
+            if m:
+                ln = m.group(1) + " " + ln.strip()[len(m.group(1)):]
+                notes["标题的 # 后面漏了空格，补上了"] = notes.get("标题的 # 后面漏了空格，补上了", 0) + 1
+            if re.match(r"^\s*>\s?", ln):
+                ln = re.sub(r"^\s*(?:>\s?)+", "", ln)
+                notes["引用块的 > 去掉了，按普通段落排"] = notes.get("引用块的 > 去掉了，按普通段落排", 0) + 1
+            new = re.sub(r"(?<![!\\])\[([^\[\]^][^\[\]]*)\]\((?:https?://|www\.|mailto:)[^()\s]*\)", r"\1", ln)
+            if new != ln:
+                ln = new
+                notes["[文字](网址) 链接只留了文字"] = notes.get("[文字](网址) 链接只留了文字", 0) + 1
+            bare = re.sub(r"`[^`]*`|\\\*|\$[^$]*\$", "", ln)
+            if TOKEN.sub("", bare).count("**") == 1 and not re.search(r"\*\*\s*(?:[pP]\s*[<＜]|[、，,表])|[\d)）]\*\*", bare):
+                self.rep.warn(f"“{ln.strip()[:20]}…”里的 ** 不成对，星号原样留在了正文里")
+            out.append(ln)
+        for k, n in notes.items():
+            self.rep.count("Markdown 写法：" + k, n)
+        self.lines = out
+
+    def order_parts(self):
+        """各部分没按装订顺序写的（如致谢写在最前面），按规范的顺序排好再生成。"""
+        def rank(title):
+            key = norm(title).lower()
+            return 0 if key in ("摘要", "中文摘要", "内容摘要") else 1 if key in ("abstract", "英文摘要") else 3 if key == "参考文献" \
+                else 4 if key.startswith("附录") else 5 if key in ("致谢", "谢辞") else 2
+        parts, fence = [[-1, "", []]], None
+        for ln in self.lines:
+            if fence:
+                fence = None if closes_fence(ln, fence) else fence
+            else:
+                fence = open_fence(ln)
+                m = None if fence else re.match(r"^\s*#\s+(.*?)(?:\s+#+)?\s*$", ln)
+                if m:
+                    parts.append([rank(m.group(1)), m.group(1), []])
+            parts[-1][2].append(ln)
+        for k, name in ((0, "摘要"), (1, "Abstract"), (3, "参考文献"), (5, "致谢")):
+            if sum(1 for p in parts if p[0] == k) > 1:
+                self.rep.warn(f"“# {name}”写了不止一次，请合并成一处")
+        want = sorted(parts, key=lambda p: p[0])
+        if want != parts:
+            self.rep.count("各部分按装订顺序排列（摘要、Abstract、正文、参考文献、附录、致谢；原稿是："
+                           + "、".join(p[1][:10] for p in parts[1:]) + "）")
+            self.lines = [ln for p in want for ln in p[2]]
+
     def build(self):
         self.parse_meta()
         self.cover()
         self.declaration()
         m = self.meta
         sec, kw_done, pending_caption, pending_unit = "pre", False, None, None
+        self.clean_markdown()
+        self.order_parts()
         i, lines = 0, self.lines
 
         def close():
@@ -528,7 +591,7 @@ class Builder:
                 continue
             if not ln:
                 continue
-            h = re.match(r"^(#{1,6})\s+(.*?)\s*#*$", ln)
+            h = re.match(r"^(#{1,6})\s+(.*?)(?:\s+#+)?$", ln)
             if h:
                 lv, title = len(h.group(1)), h.group(2).strip()
                 key = norm(title).lower()
@@ -544,7 +607,7 @@ class Builder:
                         sec = "en"
                         if not m.get("title_en"):
                             self.rep.warn("缺少英文题目（title_en），英文摘要页题目留空")
-                        self.para("en_title", m.get("title_en", "Title"), inline=False)
+                        self.para("en_title", m.get("title_en", ""), inline=False)
                         self.para("en_abs_heading", "Abstract", inline=False)
                     elif key == "参考文献":
                         sec = "refs"
@@ -553,19 +616,26 @@ class Builder:
                         sec = "appendix"
                         self.appendix_no += 1
                         self.fig = self.tbl = self.eq = 0
-                        self.para("appendix_heading", title, inline=False)
+                        a = re.match(r"^附\s*录\s*([0-9A-Za-z一二三四五六七八九十]{0,3})\s*[:：、.．]?\s*(.*)$", title)
+                        self.para("appendix_heading", "附录" + a.group(1), inline=False)
+                        if a.group(2):         # “# 附录1 调查问卷”：附录标题另起一行（规范）
+                            self.para("appendix_title", a.group(2))
                     elif key in ("致谢", "谢辞"):
                         sec = "ack"
                         self.appendix_no = 0
                         self.para("ack_heading", "致　谢", inline=False)
                     else:
                         sec = "body"
-                        self.para("h1", title, inline=False)
+                        self.para("h1", title)
                 elif sec == "body" and lv in (2, 3):
-                    self.para("h%d" % lv, title, inline=False)
+                    self.para("h%d" % lv, title)
+                elif sec == "appendix" and lv == 2 and self.blocks[-1].role == "appendix_heading":
+                    self.para("appendix_title", title)
                 elif sec == "appendix" and lv == 2:
-                    self.para("appendix_title", title, inline=False)
+                    self.para("app_sub", title)
                 else:
+                    if lv in (2, 3):
+                        self.rep.warn(f"“{ln[:20]}”写在第一个“# 章”之前或摘要、参考文献、致谢里，按普通段落排了；是正文标题就先写它所属的“# 章”")
                     self.para("body", title)   # 四级及以下标题：按规范用常规小四宋体
                 continue
             if sec == "pre":
@@ -586,8 +656,7 @@ class Builder:
             if imgs and not IMAGE.sub("", ln).strip():
                 # 一行写几张图就左右并排：每张都写了图题 → 各自编号、图题在各自下方；
                 # 只有第一张写了图题 → 共用这一个图题
-                spec = [(m.group(1).strip(), m.group(2).strip(), float(m.group(3)) if m.group(3) else None)
-                        for m in imgs]
+                spec = [(g.group(1).strip(), g.group(2).strip(), self.image_width(g)) for g in imgs]
                 if len(spec) > 1 and all(c for c, _, _ in spec):
                     self.figure_row(spec)
                 else:
@@ -608,7 +677,7 @@ class Builder:
                 rows = []
                 i -= 1
                 while i < len(lines) and lines[i].strip().startswith("|"):
-                    cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                    cells = split_row(lines[i])
                     if not all(re.fullmatch(r":?-{2,}:?", c) for c in cells):
                         rows.append(cells)
                     i += 1
@@ -617,16 +686,20 @@ class Builder:
                 while True:                # 表注（可以有几条，和表格之间空了行也认）
                     j = skip_blank(lines, i)
                     nxt = lines[j].strip() if j < len(lines) else ""
-                    if not re.match(r"^(?:附注[:：]|注[:：\d]|说明[:：]|资料来源|数据来源|来源[:：])", nxt):
+                    if not re.match(r"^(?:附注[:：]|注[:：\d]|说明[:：]|资料来源|数据来源|来源[:：])", nxt) \
+                            and not SIG_NOTE.match(nxt):    # “***p<0.001，**p<0.01”“***、**、*分别表示……”
                         break
                     self.para("tbl_note", nxt)
                     i = j + 1
                 continue
             if ln.startswith("$$"):
-                buf = ln[2:]
-                while not buf.rstrip().endswith("$$") and i < len(lines):
+                buf, at = ln[2:], i
+                while not buf.rstrip().endswith("$$") and i < len(lines) and not re.match(r"^\s*(?:#{1,6}\s|```|~~~|\$\$.+|!\[)", lines[i]):
                     buf += " " + lines[i].strip()
                     i += 1
+                if not buf.rstrip().endswith("$$"):      # 没有结束的 $$：只把这一行当公式，后面的照常排
+                    buf, i = ln[2:], at
+                    self.rep.warn(f"公式“{ln[:24]}”没有结束的 $$，只把这一行当成公式，请检查")
                 self.equation(buf.rstrip().removesuffix("$$").strip())
                 continue
             self.para("body", re.sub(r"^[-*+]\s+", "", ln))
@@ -634,7 +707,14 @@ class Builder:
         unused = [k for k in self.footnotes if k not in self.used_notes]
         if unused:
             self.rep.warn(f"脚注 {'、'.join(f'[^{k}]' for k in unused)} 定义了但正文里没有用到，没有输出")
-        return xf.format_document(self.doc, self.blocks, self.rep)
+        blocks = xf.format_document(self.doc, self.blocks, self.rep)
+        for om in xf.slant_variables(blocks):
+            omml.conform(om)
+        xf.italic_variables(blocks, self.rep)
+        return blocks
+
+
+SIG_NOTE = re.compile(r"^[*＊]{1,3}\s*(?:[pP]\s*[<＜≤]|[、,，]\s*[*＊]|(?:分别)?表示(?=\s|[pP\d]|在|通过|达到|显著|系数|结果))")   # 表格下面解释显著性星号的表注
 
 
 def main():
@@ -648,6 +728,8 @@ def main():
     a = ap.parse_args()
     b = Builder(a.input)
     b.build()
+    if _deps.busy(a.output):
+        sys.exit(_deps.busy(a.output))
     os.makedirs(os.path.dirname(os.path.abspath(a.output)), exist_ok=True)
     b.doc.save(a.output)
     report = b.rep.to_markdown("论文生成报告")
@@ -655,7 +737,7 @@ def main():
         fh.write(report)
     print(report)
     print(f"已输出：{a.output}")
-    print("下一步：python word_tools.py refresh <输出文件> --pad-odd --pdf <x.pdf> --preview <目录>  （生成目录页码并预览）")
+    print("下一步：python word_tools.py refresh <输出文件> --pdf <x.pdf> --preview <目录>  （生成目录页码并预览）")
     return 0
 
 

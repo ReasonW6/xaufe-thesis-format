@@ -2,11 +2,10 @@
 # -*- coding: utf-8 -*-
 """借助本机 Word（没有则退回 LibreOffice）完成 python-docx 做不了的事。
 
-  python word_tools.py refresh 论文.docx [--pdf 论文.pdf] [--preview 预览目录] [--page 3 --page 7] [--pad-odd]
+  python word_tools.py refresh 论文.docx [--pdf 论文.pdf] [--preview 预览目录] [--page 3 --page 7]
       更新目录和所有域（页码才会是对的），可选导出 PDF、生成缩略图拼版 / 指定页的大图用于目检。
       找不到 Word 时：在文档里打上“打开时更新域”的标记，用户用 Word 打开时会提示更新；
-      有 LibreOffice 时，按它的排版算出目录条目和页码写进 docx（用 python-docx 写，不让 LibreOffice 另存），
-      --pad-odd 也按它的排版判断目录/正文是否在奇数页，需要时补空白页。
+      有 LibreOffice 时，按它的排版算出目录条目和页码写进 docx（用 python-docx 写，不让 LibreOffice 另存）。
 
   python word_tools.py render 原稿.docx --pdf 原稿.pdf [--preview 预览目录]
       只读渲染，不改动文件。想看用户原稿的样子时用它（refresh 会保存文件，只能用在输出文件上）。
@@ -38,8 +37,36 @@ try {
   foreach ($types in @(@(12, 63), @(3, 37, 72))) {
     foreach ($f in $doc.Fields) { if ($types -contains $f.Type) { $null = $f.Update() } }
   }
-  # 规范：目录、正文从奇数页起排。Word 的“奇数页分节符”按页码判断，页码重排为 1 后不起作用，
-  # 所以这里按物理页判断；XUFE_PAD=1 时在前一节末尾补一个空白页。
+  # 图题、表格正好排到页尾时，它后面的空行会落到下一页页首，看着像多空了一行。把这种空行换成同样高的段落间距：
+  # 间距在页首、页尾不占位置；以后内容增删、图表挪回页中间时，仍然是“与下文留一空行”。
+  if ($doc.TablesOfContents.Count -ge 1) {
+    $bodySec = $doc.TablesOfContents.Item(1).Range.Sections.Item(1).Index + 1
+    if ($bodySec -le $doc.Sections.Count) {
+      $r = $doc.Sections.Item($bodySec).Range
+      $r.Collapse(1)
+      $pg = $r.Information(3) + 1
+      $top = 0
+      while ($pg -le $doc.ComputeStatistics(2)) {
+        $p = $doc.Range().GoTo(1, 1, $pg).Paragraphs.Item(1)
+        $prev = $p.Previous(1)
+        $next = $p.Next(1)
+        if ($p.Range.Text -eq "`r" -and -not $p.PageBreakBefore -and $prev -and $next -and -not $next.PageBreakBefore `
+            -and $prev.Range.Text.IndexOf([char]12) -lt 0 -and $prev.Range.Text -ne "`r" `
+            -and $prev.Range.Sections.Item(1).Index -eq $p.Range.Sections.Item(1).Index) {
+          $afterTable = $prev.Range.Information(12)
+          if (-not ($afterTable -and $next.Range.Information(12))) {
+            if ($afterTable) { $next.SpaceBefore = $p.LineSpacing } else { $prev.SpaceAfter = $p.LineSpacing }
+            $null = $p.Range.Delete()
+            $doc.Repaginate()
+            $top++
+          }
+        }
+        $pg++
+      }
+      if ($top) { "TOPBLANK=" + $top }
+    }
+  }
+  # 规范：目录、正文从奇数页起排。按页码算：两部分的页码各自从 1 编起就是奇数页，前面不补空白页。这里只报告从全文第几页开始
   if ($doc.TablesOfContents.Count -ge 1) {
     $tocSec = $doc.TablesOfContents.Item(1).Range.Sections.Item(1).Index
     foreach ($pair in @(@($tocSec, "TOC"), @(($tocSec + 1), "BODY"))) {
@@ -48,23 +75,6 @@ try {
       $first = $doc.Sections.Item($idx).Range
       $first.Collapse(1)
       $page = $first.Information(3)
-      if ($page % 2 -eq 0 -and $env:XUFE_PAD -eq "1") {
-        # 在上一节末尾（分节符之前）垫两个空段落，给倒数第二段设“段前分页”，空白页落在它上面。
-        # 两个坑：直接插分页符时，Word 会把分页符和紧跟的段落标记留在同一页，不产生空白页；
-        # 只含分节符的那个段落上的“段前分页”会被 Word 忽略，所以要设在它前面一段。
-        $r = $doc.Sections.Item($idx - 1).Range
-        $null = $r.MoveEnd(1, -1)
-        $r.Collapse(0)
-        $r.InsertParagraphAfter()
-        $r.InsertParagraphAfter()
-        $paras = $doc.Sections.Item($idx - 1).Range.Paragraphs
-        $paras.Item($paras.Count - 1).Format.PageBreakBefore = $true
-        $doc.Repaginate()
-        $first = $doc.Sections.Item($idx).Range
-        $first.Collapse(1)
-        "PADDED=" + $pair[1]
-        $page = $first.Information(3)
-      }
       "START " + $pair[1] + "=" + $page
     }
   }
@@ -85,8 +95,8 @@ try {
       $lastPage = $t.Range.Characters.Last.Information(3)
       if ($lastPage -le $firstPage) { continue }
       $split = 0
-      foreach ($c in $t.Range.Cells) {
-        if ($c.RowIndex -gt 1 -and $c.ColumnIndex -eq 1 -and $c.Range.Information(3) -gt $firstPage) { $split = $c.RowIndex; break }
+      foreach ($c in $t.Range.Cells) {   # 第一列纵向合并时，合并区域后面的行在第 1 列没有单元格，所以各列都看
+        if ($c.RowIndex -gt 1 -and $c.Range.Information(3) -gt $firstPage) { $split = $c.RowIndex; break }
       }
       if ($split -gt 0) { "TBLSPLIT " + $ti + " " + $split + " " + $t.Rows.Count }
     }
@@ -188,7 +198,7 @@ finally:
 NAMES = {"TOC": "目录", "BODY": "正文"}
 
 
-def _run_word(script, src, dst=None, timeout=300, pad=False, cont=False):
+def _run_word(script, src, dst=None, timeout=300, cont=False):
     """用 PowerShell 驱动 Word。成功返回输出文本，Word 不可用返回 None。"""
     if os.name != "nt":
         return None
@@ -196,7 +206,7 @@ def _run_word(script, src, dst=None, timeout=300, pad=False, cont=False):
     if not exe:
         return None
     env = dict(os.environ, XUFE_IN=os.path.abspath(src), XUFE_OUT=os.path.abspath(dst) if dst else "",
-               XUFE_PAD="1" if pad else "0", XUFE_CONT="1" if cont else "0")
+               XUFE_CONT="1" if cont else "0")
     with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False, encoding="utf-8-sig") as fh:
         fh.write(script)
     try:
@@ -224,7 +234,7 @@ def _soffice(src, fmt, outdir):
     return out if r.returncode == 0 and os.path.exists(out) else None
 
 
-# ───────── 没有 Word 时：LibreOffice 更新目录后导出 PDF（只读），按 PDF 判断奇数页并补空白页 ─────────
+# ───────── 没有 Word 时：LibreOffice 更新目录后导出 PDF（只读），按 PDF 里的页码填目录 ─────────
 
 def _soffice_exe():
     exe = shutil.which("soffice") or shutil.which("libreoffice")
@@ -357,9 +367,6 @@ def _fill_toc(docx_path, entries):
     return True
 
 
-_PAD_MARK = "_XufeOddPad"
-
-
 def _sect_paras(doc):
     """正文里带分节符的段落（按顺序）。第 k 个就是第 k 节的最后一段。"""
     from xufe_format import W
@@ -367,18 +374,16 @@ def _sect_paras(doc):
 
 
 def _unpad(doc):
-    """去掉以前用 --pad-odd 补的空白页（内容增删后重新判断）。返回去掉的个数。"""
-    from xufe_format import W, PPR_ORDER, _insert_ordered
+    """去掉 v1.0.2 及以前在目录、正文前补的空白页：上一节末尾的一段“段前分页”空段落，加一段只含分节符的空段落。返回去掉的个数。"""
+    from xufe_format import W, PPR_ORDER, _insert_ordered, is_blank
     n = 0
-    for bm in list(doc.element.body.iter(W("bookmarkStart"))):
-        if not (bm.get(W("name")) or "").startswith(_PAD_MARK):
+    for p2 in _sect_paras(doc):
+        p1 = p2.getprevious()
+        prev = p1.getprevious() if p1 is not None else None
+        if prev is None or prev.tag != W("p") or p1.tag != W("p") or not is_blank(p1) or not is_blank(p2) \
+                or p1.find(W("pPr") + "/" + W("pageBreakBefore")) is None or prev.find(W("pPr") + "/" + W("sectPr")) is not None:
             continue
-        p1 = bm.getparent()
-        p2 = p1.getnext()
-        prev = p1.getprevious()
-        sp = p2.find(W("pPr") + "/" + W("sectPr")) if p2 is not None else None
-        if sp is None or prev is None or prev.tag != W("p"):
-            continue
+        sp = p2.find(W("pPr") + "/" + W("sectPr"))
         ppr = prev.find(W("pPr"))
         if ppr is None:
             from docx.oxml import OxmlElement
@@ -389,112 +394,6 @@ def _unpad(doc):
         p2.getparent().remove(p2)
         n += 1
     return n
-
-
-def _pad_section(doc, sec_idx):
-    """在第 sec_idx 节（0 起）之前补一个空白页：上一节末尾加两段空段落，
-    前一段“段前分页”，分节符挪到后一段（只含分节符的段落上的“段前分页”Word 会忽略）。"""
-    from docx.oxml import OxmlElement
-    from xufe_format import W, PPR_ORDER, _insert_ordered
-    holder = _sect_paras(doc)[sec_idx - 1]
-    sp = holder.find(W("pPr") + "/" + W("sectPr"))
-    sp.getparent().remove(sp)
-    p1, p2 = OxmlElement("w:p"), OxmlElement("w:p")
-    ppr1 = OxmlElement("w:pPr")
-    ppr1.append(OxmlElement("w:pageBreakBefore"))
-    p1.append(ppr1)
-    used = {int(b.get(W("id"))) for b in doc.element.body.iter(W("bookmarkStart")) if (b.get(W("id")) or "").isdigit()}
-    bid = str(max(used | {9000}) + 1)
-    bs, be = OxmlElement("w:bookmarkStart"), OxmlElement("w:bookmarkEnd")
-    bs.set(W("id"), bid)
-    bs.set(W("name"), f"{_PAD_MARK}{bid}")
-    be.set(W("id"), bid)
-    p1.append(bs)
-    p1.append(be)
-    ppr2 = OxmlElement("w:pPr")
-    _insert_ordered(ppr2, sp, PPR_ORDER)
-    p2.append(ppr2)
-    holder.addnext(p1)
-    p1.addnext(p2)
-
-
-def _section_heads(doc):
-    """目录节、正文节各自第一段有文字的段落（用来在 PDF 里找它们落在第几页）。"""
-    from xufe_format import W, norm, para_text
-    body = doc.element.body
-    sec, firsts, toc_sec = 0, {}, None
-    for p in body.iter(W("p")):
-        t = norm(para_text(p))
-        instr = "".join(x.text or "" for x in p.iter(W("instrText")))
-        if toc_sec is None and "TOC" in instr:
-            toc_sec = sec
-        if t and sec not in firsts:
-            firsts[sec] = t
-        if p.find(W("pPr") + "/" + W("sectPr")) is not None:
-            sec += 1
-    if toc_sec is None:
-        return {}
-    return {"TOC": (toc_sec, firsts.get(toc_sec)), "BODY": (toc_sec + 1, firsts.get(toc_sec + 1))}
-
-
-def _find_page(pdf, head, after=0):
-    """head 作为页首（页眉区以下的前几行）出现的第一个物理页（1 起）；目录条目（带点线/末尾页码）不算。"""
-    import re
-    from check_format import pdf_pages
-    from xufe_format import norm
-    key = head[:8]
-    d = pdf_pages(pdf) or []
-    for k in range(after, len(d)):
-        ph, bl = d[k]
-        bl = sorted((b for b in bl if ph * 0.05 < b[1] < ph * 0.9),
-                    key=lambda b: (round(b[1]), b[0]))
-        lines = [norm(x) for b in bl for x in b[4].splitlines() if norm(x)][:4]
-        for x in lines:
-            if x.startswith(key) and not re.search(r"[\.·…]{4,}|\d+$", x[len(key):] if len(x) > len(key) else ""):
-                return k + 1
-    return None
-
-
-def _pad_odd_without_word(docx_path):
-    """返回 [(名称, 起始物理页, 是否补过页)]；做不了时返回 None。"""
-    from docx import Document
-    import importlib.util
-    if not any(importlib.util.find_spec(m) for m in ("pymupdf", "fitz", "pypdfium2")):
-        print("--pad-odd：PyMuPDF、pypdfium2 都没装（pip install pypdfium2），无法判断页码，本次未补页", file=sys.stderr)
-        return None
-    if not _soffice_exe():
-        print("--pad-odd：本机既没有 Word 也没有 LibreOffice，无法判断目录/正文落在第几页，本次未补页。"
-              "请提醒用户打印前自己检查目录、正文是否在奇数页（右手页）。", file=sys.stderr)
-        return None
-    doc = Document(docx_path)
-    if _unpad(doc):
-        doc.save(docx_path)
-    result, after = [], 0
-    tmpdir = tempfile.mkdtemp(prefix="xufe_pad_")
-    try:
-        for name in ("TOC", "BODY"):
-            heads = _section_heads(Document(docx_path))
-            if name not in heads or not heads[name][1]:
-                continue
-            sec_idx, head = heads[name]
-            pdf, _ = _lo_pdf(docx_path, os.path.join(tmpdir, f"{name}.pdf"))
-            page = _find_page(pdf, head, after) if pdf else None
-            if page is None:
-                print(f"--pad-odd：在 LibreOffice 排出的 PDF 里没找到{NAMES[name]}的起始页，未处理", file=sys.stderr)
-                continue
-            padded = False
-            if page % 2 == 0:
-                doc = Document(docx_path)
-                _pad_section(doc, sec_idx)
-                doc.save(docx_path)
-                pdf, _ = _lo_pdf(docx_path, os.path.join(tmpdir, f"{name}_2.pdf"))
-                page = _find_page(pdf, head, after) if pdf else page + 1
-                padded = True
-            result.append((name, page, padded))
-            after = page
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-    return result
 
 
 _CONT_MARK = "_XufeContTable"
@@ -518,8 +417,18 @@ def _split_tables(doc, splits):
     下半部分重复表头、上方加“续表N”（段前分页，紧跟表格）。返回实际拆开的个数和没法拆的说明。"""
     import copy
     from docx.oxml import OxmlElement
-    from xufe_format import (W, CAPTION_RE, _find_style, make_run, norm, para_text, reset_ppr, set_ppr)
+    from xufe_format import (W, CAPTION_RE, _find_style, make_run, norm, para_text, reset_ppr, set_ppr, split_merged_cells)
     tables = _body_tables(doc)
+    def rest_of(tbl):
+        """上一轮已经拆出去的下半部分：(续表题和单位等段落, 表格)；后面不是续表时返回 None。"""
+        cap, els = tbl.getnext(), []
+        while cap is not None and cap.tag == W("p") and len(els) < 3:
+            els.append(cap)
+            cap = cap.getnext()
+        if els and cap is not None and cap.tag == W("tbl") and any(
+                (b.get(W("name")) or "").startswith(_CONT_MARK) for b in els[0].iter(W("bookmarkStart"))):
+            return els, cap
+        return None
     st = _find_style(doc.styles.element, "caption")
     cap_style = st.get(W("styleId")) if st is not None else "Caption"
     used = {int(b.get(W("id"))) for b in doc.element.body.iter(W("bookmarkStart")) if (b.get(W("id")) or "").isdigit()}
@@ -546,8 +455,11 @@ def _split_tables(doc, splits):
             return any(v.get(W("val")) in (None, "continue") for v in tr.iter(W("vMerge")))
         while k > len(header) and continues(rows[k]):
             k -= 1
+        if row - 1 - k > 5 or k <= len(header) < row - 1:     # 合并的一组太长（退回去会空出半页，或一行都不剩）：就在这里拆，续表里把合并的文字再写一遍
+            k = row - 1
+            split_merged_cells(rows, k)
         # 表题：往上找最近的“表N …”
-        num, prev = None, tbl.getprevious()
+        num, prev, unit = None, tbl.getprevious(), None
         for _ in range(4):
             if prev is None or prev.tag != W("p"):
                 break
@@ -556,10 +468,12 @@ def _split_tables(doc, splits):
                 num = para_text(prev)[:m.start(1)].strip() + "续表" + m.group(3)   # 附录里是“附录1续表1”
                 break
             if norm(para_text(prev)):
-                break
+                if unit is not None or len(norm(para_text(prev))) > 20:
+                    break
+                unit = prev                # 表题和表格之间的单位行（“万元”“%”）：续表上方也写上
             prev = prev.getprevious()
         if k <= len(header) or num is None:
-            skipped.append(f"第 {ti} 个表格" + ("（上方没找到“表N”表题）" if num is None else "（表头太高，没法拆）"))
+            skipped.append(f"第 {ti} 个表格" + ("（上方没找到“表N”表题）" if num is None else "（第一页只放得下表头，没法拆）"))
             continue
         t2 = OxmlElement("w:tbl")
         for child in tbl:
@@ -576,6 +490,13 @@ def _split_tables(doc, splits):
             t2.append(h)
         for tr in rows[k:]:
             t2.append(tr)
+        later = rest_of(tbl)               # 版面变了、上半部分又跨页：剩下几行和原来的续表并起来，不另成一小段
+        if later:
+            els, t3 = later
+            for tr in t3.findall(W("tr"))[len(header):]:
+                t2.append(tr)
+            for x in els + [t3]:
+                x.getparent().remove(x)
         cap = OxmlElement("w:p")
         reset_ppr(cap, cap_style)
         set_ppr(cap, "keepNext")
@@ -594,6 +515,8 @@ def _split_tables(doc, splits):
         cap.append(be)
         tbl.addnext(cap)
         cap.addnext(t2)
+        if unit is not None:
+            cap.addnext(copy.deepcopy(unit))
         done += 1
     return done, skipped
 
@@ -653,12 +576,18 @@ def _render_pdf(pdf, outdir, pages):
 
 def refresh(a):
     from docx import Document
+    for path in (a.docx, a.pdf):
+        if _deps.busy(path):
+            sys.exit(_deps.busy(path))
     doc = Document(a.docx)
-    if not a.no_continued and _unsplit_tables(doc):
+    blanks = _unpad(doc)
+    if (not a.no_continued and _unsplit_tables(doc)) or blanks:
         doc.save(a.docx)
-    out = _run_word(PS_REFRESH, a.docx, a.pdf, pad=a.pad_odd, cont=not a.no_continued)
+    if blanks:
+        print(f"去掉了以前在目录、正文前补的 {blanks} 个空白页（页码从 1 编起就是奇数页起排，不用补）")
+    out = _run_word(PS_REFRESH, a.docx, a.pdf, cont=not a.no_continued)
     cont_total, cont_skipped = 0, []
-    padded = [ln for ln in (out or "").splitlines() if ln.startswith("PADDED=")]
+    moved = [ln for ln in (out or "").splitlines() if ln.startswith("TOPBLANK=")]
     for _ in range(8):   # 拆一次可能让下半部分又跨页，反复到没有跨页的表为止
         if out is None or a.no_continued:
             break
@@ -672,25 +601,23 @@ def refresh(a):
             break
         doc.save(a.docx)
         cont_total += n
-        out = _run_word(PS_REFRESH, a.docx, a.pdf, pad=a.pad_odd, cont=True)
-        padded += [ln for ln in (out or "").splitlines() if ln.startswith("PADDED=")]
+        out = _run_word(PS_REFRESH, a.docx, a.pdf, cont=True)
+        moved += [ln for ln in (out or "").splitlines() if ln.startswith("TOPBLANK=")]
     if cont_total:
         print(f"有表格跨页：拆开了 {cont_total} 处，下一页加了“续表N”并重复表头")
     for x in cont_skipped:
         print(f"{x}跨页了，但没能自动加续表，请人工处理")
     if out is not None:
         print("已用 Word 更新目录与域。")
-        out = "\n".join([ln for ln in out.splitlines() if not ln.startswith("PADDED=")] + padded)
+        out = "\n".join([ln for ln in out.splitlines() if not ln.startswith("TOPBLANK=")] + moved)
         for line in out.splitlines():
             if line.startswith("PAGES="):
                 print(f"全文共 {line[6:]} 页")
-            elif line.startswith("PADDED="):
-                print(f"已在{NAMES.get(line[7:], line[7:])}之前补入一个空白页")
+            elif line.startswith("TOPBLANK="):
+                print(f"有 {line[9:]} 处图表正好排到页尾，后面的空行落到了下一页页首：改成同样高的段落间距，页首不再多空一行")
             elif line.startswith("START "):
                 name, page = line[6:].split("=")
-                name = NAMES.get(name, name)
-                odd = int(page) % 2 == 1
-                print(f"{name}起始于第 {page} 物理页（{'奇数页 ✓' if odd else '偶数页 ✗ 规范要求奇数页，可加 --pad-odd 自动补空白页'}）")
+                print(f"{NAMES.get(name, name)}从整份文件的第 {page} 页开始")
         pdf = a.pdf
     else:
         from docx import Document
@@ -700,11 +627,10 @@ def refresh(a):
         doc.save(a.docx)
         tmp = tempfile.mkdtemp(prefix="xufe_lo_")
         pdf = os.path.abspath(a.pdf) if a.pdf else os.path.join(tmp, "final.pdf")
-        # 有 LibreOffice 时：按它的排版算出目录页码写进 docx（先写目录，再补奇数页，再按最终版面写一遍页码）
+        # 有 LibreOffice 时：按它的排版算出目录页码写进 docx（写进目录后版面可能变，再按新版面写一遍）
         got, toc = _lo_pdf(a.docx, os.path.join(tmp, "toc.pdf"))
         if toc:
             _fill_toc(a.docx, toc)
-        res = _pad_odd_without_word(a.docx) if a.pad_odd else None
         for _ in range(3):
             got, toc = _lo_pdf(a.docx, pdf)
             if not toc or not _fill_toc(a.docx, toc):
@@ -715,13 +641,6 @@ def refresh(a):
         else:
             print("没有 Word，也没有可用的 LibreOffice（UNO）：已在文档中标记“打开时更新域”，但 docx 里的目录还是占位文字，"
                   "必须提醒用户：用 Word 打开时选择“是”更新，或在目录上右键 → 更新域 → 更新整个目录（WPS 同理）。")
-        for name, page, padded in res or ():
-            if padded:
-                print(f"已在{NAMES[name]}之前补入一个空白页")
-            print(f"{NAMES[name]}起始于第 {page} 物理页（{'奇数页 ✓' if page % 2 else '偶数页 ✗'}）")
-        if res:
-            print("以上页码按 LibreOffice 的排版判断（中文字符等宽，与 Word 通常一致）；"
-                  "提醒用户打印前在 Word 里翻一下，确认目录、正文都在右手页。")
         if not got:
             pdf = None
             if a.pdf or a.preview:
@@ -771,7 +690,6 @@ def main():
     r.add_argument("docx")
     r.add_argument("--pdf")
     r.add_argument("--preview", help="预览图输出目录（需同时给 --pdf）")
-    r.add_argument("--pad-odd", action="store_true", help="目录/正文若落在偶数页，在其前补一个空白页")
     r.add_argument("--page", type=int, action="append", default=[], help="另外输出该页的大图，可重复")
     r.add_argument("--no-continued", action="store_true", help="不处理跨页表格（默认：用 Word 时自动拆表加“续表”）")
     r.set_defaults(fn=refresh)
