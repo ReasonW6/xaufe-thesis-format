@@ -942,7 +942,7 @@ def check(path, pdf=None, orig=None):
                 zone = "toc"
             elif zone in ("zh", "en", "toc", "front") and is_h1(el, t):
                 zone = "body"
-            elif n == "参考文献" or zone in ("body", "appendix") and n.lower() in ("references", "bibliography"):
+            elif n == "参考文献" or zone in ("body", "appendix") and n.lower() in ("references", "bibliography", "workscited"):
                 zone = "refs"
             elif APPX.match(n):
                 zone = "appendix"
@@ -1536,7 +1536,7 @@ def check(path, pdf=None, orig=None):
                 c.check_para(el, where, jc="both", line=400, rule=["exact", "atLeast"] if has_math else "exact",
                              first=None if el.find(W + "pPr/" + W + "numPr") is not None else 2)
         elif z == "refs":
-            if n.lower() in ("references", "bibliography"):
+            if n.lower() in ("references", "bibliography", "workscited"):
                 c.bad(where, f"参考文献的标题应写作“参考文献”（三号黑体居中），实际 {t.strip()!r}")
             elif n == "参考文献":
                 if t.strip() != n:
@@ -2288,14 +2288,17 @@ def check(path, pdf=None, orig=None):
             sn = o.style_name(o.pstyle(p))
             if len(t) < 8 or sn.startswith("toc") or re.search(r"(\.{3,}|…{2,})\d*$", t) or "目录" in sn:
                 continue
+            # 英文的章、附录编号（“Chapter One”“Appendix A”）换成了“1”“附录1”：先去掉，再比
+            en_head = re.sub(r"^\s*(?:(?:Chapter|CHAPTER)\s*(?:\d{1,2}|(?i:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)|[IVX]{1,4})"
+                             r"|(?:Appendix|APPENDIX)(?:\s*(?:\d{1,2}|[A-Z]))?)(?![A-Za-z])[\s:：.．]*", "", text_of(p))
             core = re.sub(r"^(第[一二三四五六七八九十\d]+[章节]|[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[)）]|"
                           r"(?!\d{1,2}(?:[A-Z+](?![A-Za-z])|[型后岁代维]))\d+([.\-－—–]\d+)*[、.．]?|[\[［【]\d+[\]］】]|[【\[［](摘要|abstract|关键词|主题词|keywords?)[】\]］][:：]?|"
-                          r"(摘要|abstract)[:：]|(关键[词字]|主题词|key\s*words?)[:：]?)", "", clean(text_of(p)), flags=re.I)
+                          r"(摘要|abstract)[:：]|(关键[词字]|主题词|key\s*words?)[:：]?)", "", clean(en_head), flags=re.I)
             probe = unify(core)[:20].casefold()   # 不用 lower()：希腊字母 Σ 在词尾会变成 ς
             if re.search(r"[〇○零一二三四五六七八九]{4}年", t) and len(t) <= 20 or re.fullmatch(
                     r"[（(【]?(?:[一二三四五六\d]{1,2}[)）、.．])?(?:[中英外]文|国内|国外|著作|专著|期刊|论文|网络|电子|其他|主要)+(?:参考)?(?:文献|资料|类|部分)+[)）】]?[:：]?", t):
                 continue   # 封面的汉字日期改成阿拉伯数字；参考文献里“中文文献”这类分组小标题，按引用先后重排后去掉
-            if "更新域" in t or cover_placeholder.search(t) or t.lower() in ("references", "bibliography") \
+            if "更新域" in t or cover_placeholder.search(t) or re.sub(r"\s+", "", t.lower()) in ("references", "bibliography", "workscited", "worksconsulted") \
                     or re.fullmatch(r"acknowledge?ments?", t.strip().lower()):   # 换成了“参考文献”“致　谢”
                 continue
             if probe and probe not in out_text:

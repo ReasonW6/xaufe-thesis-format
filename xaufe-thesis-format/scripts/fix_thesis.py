@@ -41,7 +41,31 @@ INLINE_EN = re.compile(r"^\s*(?:[【\[［〔]\s*abstract\s*[】\]］〕]\s*[:：
 # 关键词行：标签后面要跟冒号、括号或空格（“主题词是表达……”这种说明文字不算）
 ZH_KW = re.compile(r"^\s*(?:[【\[［〔]\s*(?:关键[词字]|主题词)\s*[】\]］〕]|(?:关键[词字]|主题词)\s*[:：\s])")
 EN_KW = re.compile(r"^\s*(?:[【\[［〔]\s*key\s*-?\s*words?\s*[】\]］〕]|key\s*-?\s*words?\s*[:：])", re.I)
-APPX = re.compile(r"^\s*附\s*录\s*([0-9A-Za-z%s]{0,3})\s*[:：、.．]?\s*(.*?)\s*$" % CN_NUM)
+_APPX_CN = re.compile(r"^\s*附\s*录\s*([0-9A-Za-z%s]{0,3})\s*[:：、.．]?\s*(.*?)\s*$" % CN_NUM)
+# 英语专业论文的“Appendix A Translation Samples”“APPENDIX 1”：和“附录A 标题”一样处理，标号再改成“附录1”
+_APPX_EN = re.compile(r"^\s*(?:Appendix|APPENDIX)(?:\s*(\d{1,2}|[A-Z])(?![A-Za-z]))?\s*[:：.．]?\s*(.*?)\s*$")
+
+
+class _Appx:
+    """附录行的匹配：中文“附录A 标题”或英文“Appendix A Title”。group(1) 是标号（没有时为空串），group(2) 是标题。"""
+    @staticmethod
+    def match(text):
+        m = _APPX_CN.match(text) or _APPX_EN.match(text)
+        return m and _AppxMatch(m)
+
+
+class _AppxMatch:
+    def __init__(self, m):
+        self.m, self.en = m, m.re is _APPX_EN
+
+    def group(self, k):
+        return self.m.group(k) or ""
+
+    def start(self, k):
+        return self.m.start(k)
+
+
+APPX = _Appx()
 EN_META = re.compile(r"^\s*(?:author|tutor|student|adviser|advisor|supervisor|name|major|specialty|college|school|"
                      r"department|class)\s*[:：]", re.I)
 ZH_META = re.compile(r"学生|指导|导师|专业|学院|姓名|班级|学号")
@@ -462,6 +486,8 @@ def _pattern_level(f, scheme, h1_count):
         return None
     if not n or len(n) > 40 or n[-1] in END_PUNCT or f.img or f.math or re.match(r"\s*\d", f.text) and xf._PSEUDO_FLOW.match(f.text.strip()):
         return None
+    if re.match(r"^\s*(?:Chapter|CHAPTER)\s*(?:\d{1,2}|%s)(?![A-Za-z])" % xf.EN_CHAP_NUM, f.text) and (f.heading_look or f.center):
+        return 1                        # 英语专业论文没套标题样式的“Chapter One Introduction”
     if scheme == "cn_sec":
         # “第一章 / 第一节 / 一、/（一）”：第三级是“一、”，“（一）”是第四级，按规范就是正文
         if re.match(r"^第[%s\d]+章" % CN_NUM, n):
@@ -655,12 +681,13 @@ def detect(doc, blocks, forced=None):
         if c in ("目录", "目次") and (zone in _PRE_BODY_ZONES or h1_count == 0):
             return "toc_heading", "“目录”"
         if c in ("参考文献", "主要参考文献", "参考资料", "参考书目", "文献") and (c == "参考文献" or f.center or f.level or f.heading_look) \
-                or c.lower() in ("references", "reference", "bibliography") and h1_count and (f.center or f.level or f.heading_look):
+                or c.lower() in ("references", "reference", "bibliography", "workscited", "worksconsulted") and h1_count \
+                and (f.center or f.level or f.heading_look):
             return "ref_heading", "“参考文献”"
         m = APPX.match(f.text)
         if m and (zone not in ("cover", "decl", "toc") or zone == "decl" and h1_count):
             label, rest = m.group(1), m.group(2)
-            if not rest and len(n) <= 8:
+            if not rest and (len(n) <= 8 or m.en and len(n) <= 10):
                 return "appendix_heading", "“附录”"
             # “附录1”下一行不带编号的“附录××”（如模板占位字“附录标题”）是这个附录的标题，不是新的附录
             title_line = not label and pj is not None and blocks[pj].role == "appendix_heading"
@@ -668,7 +695,7 @@ def detect(doc, blocks, forced=None):
             look = f.level or f.heading_look or zone in ("refs", "appendix", "ack") or f.brk_before
             if rest and len(norm(rest)) <= 30 and rest[-1] not in END_PUNCT and (label or f.level or f.heading_look) \
                     and (look or re.match(r"^\s*附\s*录\s*[0-9A-Za-z%s]{1,3}[\s　:：、.．]" % CN_NUM, f.text)) \
-                    and not (_APPX_SENTENCE.match(rest) and not f.level) \
+                    and not (_APPX_SENTENCE.match(rest) and not f.level) and not (m.en and rest.endswith(".")) \
                     and not title_line and not re.match(r"^[-－]?\s*续?[图表]\s*\d", rest):
                 return "appendix_heading", "SPLIT_APPX"
         if c in ("致谢", "谢辞", "致谢词", "鸣谢", "后记") and (zone not in ("cover", "decl", "toc") or zone == "decl" and h1_count):

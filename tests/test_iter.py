@@ -70,7 +70,7 @@ REFS = ["李航.统计学习方法[M].北京:清华大学出版社,2019.", "周�
         "Breiman L. Random forests[J]. Machine Learning, 2001, 45(1): 5-32.", "Chen T. XGBoost[C]. KDD, 2016: 785-794."]
 
 
-def draft(body, refs=REFS, appendix=None, decl=(), heads=True, ack="致谢"):
+def draft(body, refs=REFS, appendix=None, decl=(), heads=True, ack="致谢", refhead="参考文献"):
     d = Document()
     for t in ("论文题目：客户流失预警研究", "学生姓名：张三", "学号：2301", "专业：软件工程", "班级：软件2301", "指导教师：李四", "完成日期：2027年5月8日"):
         d.add_paragraph(t)
@@ -84,7 +84,7 @@ def draft(body, refs=REFS, appendix=None, decl=(), heads=True, ack="致谢"):
     if heads:
         d.add_heading("1 绪论", 1)
     body(d)
-    d.add_paragraph("参考文献")
+    center(d.add_paragraph(refhead)) if refhead != "参考文献" else d.add_paragraph(refhead)
     for k, t in enumerate(refs, 1):
         d.add_paragraph(t if re.match(r"\[\d+\]", t) else f"[{k}] {t}")
     if appendix:
@@ -1147,6 +1147,28 @@ T = texts(d)
 ok("没加粗的“1.国外研究现状”认作三级标题；冒号后面的短列项照旧是正文",
    {"1.2.1国外研究现状", "1.2.2国内研究现状"} <= set(T) and "1.文献研究法" in T and "2.案例分析法" in T, T)
 
+
+
+def b23(d):                    # 英语专业：章标题写成“Chapter One …”（没套样式、加粗），文献标题 Works Cited，附录 Appendix A
+    for t, bold in (("Chapter One Introduction", True), ("1.1 Background", True), ("Austen is widely read [1]. Nida's theory is useful [2].", False),
+                    ("Chapter Two Analysis", True), ("2.1 Lexical Level", True), ("Booth studies irony [3], and Chen compares versions [4].", False)):
+        d.add_paragraph().add_run(t).bold = bold
+
+
+def app_en(d):
+    d.add_paragraph().add_run("Appendix A Translation Samples").bold = True
+    d.add_paragraph("Sample 1: It is a truth universally acknowledged.")
+
+
+d, rep, chk = fix(draft(b23, heads=False, refhead="Works Cited", appendix=app_en, ack="Acknowledgments"))
+T = texts(d)
+ok("“Chapter One Introduction”认作一级标题，旧编号换成“1”，不会变成“1 Chapter One …”",
+   {"1 Introduction", "1.1 Background", "2 Analysis", "2.1 Lexical Level"} <= set(T) and not has(d, "Chapter"), T)
+ok("Works Cited、Appendix A 认作参考文献、附录：标题换成“参考文献”“附录1”，附录标题另起一行",
+   T.index("参考文献") < T.index("附录1") < T.index("Translation Samples") < T.index("致　谢") and not has(d, "Works Cited")
+   and sum(1 for t in T if t.startswith("[")) == 4, T)
+ok("自检不把换掉的 Chapter One、Works Cited、Appendix A 当成丢了字", "内容缺失" not in chk, chk[-600:])
+
 print("十、再修一遍，结果不变")
 
 
@@ -1179,7 +1201,8 @@ def first_diff(x, y):
 for name, body, kw in (("编号和表注", b3, {}), ("文献", b5, {}), ("宽表和图", b6, {}), ("段落", b7, {}), ("附录", b1, {"appendix": app}), ("理工科", b8, {}), ("Word 编号", b10, {}),
                        ("回归表和变量", b11, {"heads": False}), ("代码和并排图", b12, {"heads": False}), ("法学稿", b13, {"heads": False}), ("问卷财务稿", b14, {"heads": False}),
                        ("伪代码后的标题", b15, {"heads": False}), ("标题间隔", b17, {"heads": False}), ("封面校名和日期", b19, {}),
-                       ("英语专业稿", b20, {"ack": "Acknowledgements"}), ("居中的文字公式", b21, {}), ("没加粗的三级标题", b22, {"heads": False})):
+                       ("英语专业稿", b20, {"ack": "Acknowledgements"}), ("居中的文字公式", b21, {}), ("没加粗的三级标题", b22, {"heads": False}),
+                       ("英语专业稿二", b23, {"heads": False, "refhead": "Works Cited", "appendix": app_en, "ack": "Acknowledgments"})):
     d1, _, _ = fix(draft(body, **kw))
     one = os.path.join(TMP, "one.docx")
     d1.save(one)
