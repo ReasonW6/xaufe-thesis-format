@@ -1103,6 +1103,16 @@ sub = lambda d: [p.find(W("pPr") + "/" + W("pStyle")).get(W("val")) for t, p in 
 nm = lambda d, s: next(x.name for x in d.styles if x.style_id == s)
 ok("再修一遍，附录小标题还是附录小标题", [nm(d2, x) for x in sub(d2)] == ["附录小标题"] * 2, [nm(d2, x) for x in sub(d2)])
 
+md = "---\n题目: 测试\n---\n# 摘要\n甲。\n关键词：甲\n# 绪论\n回归结果见表1。\n表：回归结果\n| 变量 | 系数 |\n| --- | --- |\n| 专业性 | 0.31*** |\n***p<0.001，**p<0.01\n由表1可见，系数显著。\n**结论**：系数为正。\n# 致谢\n感谢。\n"
+open(os.path.join(TMP, "t.md"), "w", encoding="utf-8").write(md)
+run("build_thesis.py", os.path.join(TMP, "t.md"), "-o", os.path.join(TMP, "t.docx"))
+d = Document(os.path.join(TMP, "t.docx"))
+st = {t: nm(d, p.find(W("pPr") + "/" + W("pStyle")).get(W("val"))) for t, p in paras(d) if p.find(W("pPr") + "/" + W("pStyle")) is not None}
+d2, _, _ = fix(os.path.join(TMP, "t.docx"))
+st2 = {t: nm(d2, p.find(W("pPr") + "/" + W("pStyle")).get(W("val"))) for t, p in paras(d2) if p.find(W("pPr") + "/" + W("pStyle")) is not None}
+ok("Markdown 表格下面的“***p<0.001，**p<0.01”按表注排，再修一遍不变；“**结论**：”照旧是正文",
+   st.get("***p<0.001，**p<0.01") == st2.get("***p<0.001，**p<0.01") == "表注" and st.get("结论：系数为正。") == "论文正文", (st, st2))
+
 
 print("七之八、文学、英语、统计、会计案例稿")
 
@@ -1294,6 +1304,37 @@ ok("表格下面的“N=426”是表注；“***表示…”这样解释符号�
    st.get("N=426") == st.get("***表示p<0.001。") == "表注" and "像是表注" not in chk and "　" not in mt and "σT" in mt, (st, chk[-500:], mt))
 
 
+def b28(d):                    # 社工稿：学生在第二页手打了“续表1”和表头
+    d.add_paragraph("访谈对象见表1[1][2][3][4]。")
+    center(d.add_paragraph("表1 访谈对象"))
+    tbl(d, [("编号", "需求")] + [(f"A{k:02d}", "想找人说说话") for k in range(1, 15)])
+    center(d.add_paragraph("续表1"))
+    tbl(d, [("编号", "需求")] + [(f"A{k:02d}", "想找人说说话") for k in range(15, 21)])
+    d.add_paragraph("由表1可知，老人需要陪伴。")
+
+
+d, rep, chk = fix(draft(b28))
+ok("手打的“续表”并回原表，报告说清楚只有 LibreOffice 时不会重新加续表",
+   not has(d, "续表1") and has(d, "A20") and "只有 LibreOffice 时不加" in rep and sum("A0" in "".join(x.text or "" for x in t._tbl.iter(W("t"))) for t in d.tables) == 1, rep[-800:])
+
+
+def sub_on_cover(d):           # 审计稿：封面题目和“——以……为例”写在一行，摘要页上没写题目
+    d.add_paragraph("正文[1][2][3][4]。")
+
+
+sty2 = lambda d, s: [nm(d, p.find(W("pPr") + "/" + W("pStyle")).get(W("val"))) for t, p in paras(d) if t == s and p.find(W("pPr") + "/" + W("pStyle")) is not None]
+d0 = draft(sub_on_cover)
+d0.paragraphs[0].text = "论文题目：审计风险的识别与应对研究——以T会计师事务所为例"
+t0 = next(p for p in d0.paragraphs if p.text == "客户流失预警研究")
+t0._p.getparent().remove(t0._p)
+d, rep, chk = fix(d0)
+one = os.path.join(TMP, "one.docx")
+d.save(one)
+d2, _, _ = fix(one)
+ok("摘要页从封面补题目时，写在一行的副标题另起一行，再修一遍不变",
+   "论文题目" in sty2(d, "审计风险的识别与应对研究") and "论文副标题" in sty2(d, "——以T会计师事务所为例") and texts(d) == texts(d2), texts(d)[20:30])
+
+
 print("十、再修一遍，结果不变")
 
 
@@ -1328,7 +1369,7 @@ for name, body, kw in (("编号和表注", b3, {}), ("文献", b5, {}), ("宽表
                        ("伪代码后的标题", b15, {"heads": False}), ("标题间隔", b17, {"heads": False}), ("封面校名和日期", b19, {}),
                        ("英语专业稿", b20, {"ack": "Acknowledgements"}), ("居中的文字公式", b21, {}), ("带等号但不是公式", b24, {}), ("没加粗的三级标题", b22, {"heads": False}),
                        ("英语专业稿二", b23, {"heads": False, "refhead": "Works Cited", "appendix": app_en, "ack": "Acknowledgments"}),
-                       ("下标变量和带句号的标题", b25, {"heads": False}), ("正体的缩写和希腊字母下标", b26, {}), ("表下的样本量和符号注", b27, {})):
+                       ("下标变量和带句号的标题", b25, {"heads": False}), ("正体的缩写和希腊字母下标", b26, {}), ("表下的样本量和符号注", b27, {}), ("手打的续表", b28, {})):
     d1, _, _ = fix(draft(body, **kw))
     one = os.path.join(TMP, "one.docx")
     d1.save(one)

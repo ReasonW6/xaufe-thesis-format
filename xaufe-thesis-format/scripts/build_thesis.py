@@ -686,7 +686,8 @@ class Builder:
                 while True:                # 表注（可以有几条，和表格之间空了行也认）
                     j = skip_blank(lines, i)
                     nxt = lines[j].strip() if j < len(lines) else ""
-                    if not re.match(r"^(?:附注[:：]|注[:：\d]|说明[:：]|资料来源|数据来源|来源[:：])", nxt):
+                    if not re.match(r"^(?:附注[:：]|注[:：\d]|说明[:：]|资料来源|数据来源|来源[:：])", nxt) \
+                            and not SIG_NOTE.match(nxt):    # “***p<0.001，**p<0.01”“***、**、*分别表示……”
                         break
                     self.para("tbl_note", nxt)
                     i = j + 1
@@ -709,6 +710,9 @@ class Builder:
         blocks = xf.format_document(self.doc, self.blocks, self.rep)
         xf.italic_variables(blocks, self.rep)
         return blocks
+
+
+SIG_NOTE = re.compile(r"^[*＊]{1,3}\s*(?:[pP]\s*[<＜≤]|[、,，]\s*[*＊]|(?:分别)?表示)")   # 表格下面解释显著性星号的表注
 
 
 def main():

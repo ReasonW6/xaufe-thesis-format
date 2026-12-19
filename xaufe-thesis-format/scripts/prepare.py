@@ -464,5 +464,5 @@ def split_picture_captions(doc, rep):
 def merge_continued_tables(doc, rep):
     n = xf.merge_continued_tables(doc.element.body)
     if n:
-        rep.count(f"原稿里的 {n} 处“续表”并回原表（排版后版面会变，word_tools.py refresh 会按新版面重新加续表）")
+        rep.count(f"原稿里的 {n} 处“续表”并回原表（排版后版面会变，用 Word 运行 word_tools.py refresh 会按新版面重新加续表；只有 LibreOffice 时不加，要告诉用户）")
     return n

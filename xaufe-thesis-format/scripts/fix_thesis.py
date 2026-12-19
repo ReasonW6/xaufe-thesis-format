@@ -1042,6 +1042,8 @@ def restructure(doc, blocks, rep):
         if len(norm(t)) < 4:               # 封面是表格：按封面的读法取题目、副标题
             meta = cover.parse([x for x in blocks if x.zone == "cover"])[0] or {}
             t, sub = meta.get("title") or "", "——" + meta["subtitle"] if meta.get("subtitle") else sub
+        if not sub and (m := cover.INLINE_SUB.match(t)):   # 封面上题目和“——以……为例”写在一行：摘要页上分两行
+            t, sub = m.group(1), m.group(2)
         if len(norm(t)) >= 4:
             if sub:
                 _new_para_before(blocks, i, sub, "zh_subtitle", "zh_abs")

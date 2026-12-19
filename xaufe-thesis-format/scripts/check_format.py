@@ -2214,7 +2214,8 @@ def check(path, pdf=None, orig=None):
         uncont = list(dict.fromkeys(uncont))
         if uncont:
             c.bad("续表", f"有 {len(uncont)} 处表格跨页，下一页没有“续表N”：{'、'.join(uncont[:4])}。"
-                        "运行 word_tools.py refresh 会自动拆开并加上")
+                        "用 Word 运行 word_tools.py refresh 会自动拆开并加上；只有 LibreOffice 时不会加"
+                        "（表头已设成重复标题行，Word / WPS 会在下一页重复表头），请告诉用户在 Word 里跑一遍或自己补上“续表N”")
         # 页脚页码（含页底脚注文字），供人工核对“摘要 I II / 目录 1 2 / 正文 1 2 …”
         labels = []
         for ph, bl in pdoc:
