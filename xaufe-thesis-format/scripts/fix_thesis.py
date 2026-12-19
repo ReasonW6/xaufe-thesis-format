@@ -128,6 +128,7 @@ class Feat:
         self.heading_look = False
         self.style = ""
         self.listed = False         # “……如下：”后面的短列项（mark_colon_lists 判定）
+        self.sub_head = False       # “一、/（一）/1.”稿子里没加粗的三级标题（mark_plain_sub_heads 判定）
         self.plain_code = False     # 用正文字体贴进来的代码（mark_plain_code 判定）
         if b.kind != "p":
             return
@@ -428,6 +429,31 @@ def mark_colon_lists(blocks, feats):
                 break
 
 
+def mark_plain_sub_heads(blocks, feats):
+    """“一、/（一）/1.”编号的稿子，三级标题“1.国外研究现状”常常没加粗、和正文一样。紧跟在“（一）”下面、从 1 编起，
+    每条都是不带句末标点的短行、下面各有一段以上的正文，两条以上：是三级标题，不是列项。"""
+    rows = [(b, f) for b, f in zip(blocks, feats) if b.kind == "p" and not f.blank]
+    item = re.compile(r"^(\d{1,2})[\.．、](?!\d)")
+    is_item = lambda f: bool(f.n) and item.match(f.n) and len(f.n) <= 30 and f.n[-1] not in END_PUNCT and not f.img and not f.math
+    for k, (b, f) in enumerate(rows):
+        if not (f.n and re.match(r"^[（(][%s]+[)）]" % CN_NUM, f.n) and len(f.n) <= 40 and f.n[-1] not in END_PUNCT):
+            continue
+        run, j = [], k + 1
+        while j < len(rows) and is_item(rows[j][1]) and int(item.match(rows[j][1].n).group(1)) == len(run) + 1:
+            body = 0
+            j += 1
+            while j < len(rows) and not is_item(rows[j][1]) and (len(rows[j][1].n) > 30 or rows[j][1].n[-1:] in ("。", "！", "？")) and not re.match(
+                    r"^[（(]?[%s]+[、)）]" % CN_NUM, rows[j][1].n):
+                body += 1
+                j += 1
+            if not body:
+                break
+            run.append(rows[j - body - 1][1])
+        if len(run) >= 2:
+            for x in run:
+                x.sub_head = True
+
+
 def _pattern_level(f, scheme, h1_count):
     n = f.n
     if f.listed:
@@ -459,7 +485,7 @@ def _pattern_level(f, scheme, h1_count):
             return 1
         if re.match(r"^[（(][%s]+[)）]" % CN_NUM, n) and (f.heading_look or len(n) <= 25):
             return 2
-        if re.match(r"^\d{1,2}[\.．、](?!\d(?!\d{3}年|\d?世纪))", n) and f.heading_look:        # “1.1994年《劳动法》的出台”
+        if re.match(r"^\d{1,2}[\.．、](?!\d(?!\d{3}年|\d?世纪))", n) and (f.heading_look or f.sub_head):   # “1.1994年《劳动法》的出台”
             return 3
         return None
     if re.match(r"^第[%s\d]+章" % CN_NUM, n):
@@ -491,6 +517,7 @@ def detect(doc, blocks, forced=None):
     mark_plain_code(blocks, feats)
     mark_pseudo_code(blocks, feats)
     mark_colon_lists(blocks, feats)
+    mark_plain_sub_heads(blocks, feats)
     toc_span = _toc_field_span(blocks, feats)
 
     toc_span |= _typed_toc(blocks, feats)
@@ -646,6 +673,9 @@ def detect(doc, blocks, forced=None):
                 return "appendix_heading", "SPLIT_APPX"
         if c in ("致谢", "谢辞", "致谢词", "鸣谢", "后记") and (zone not in ("cover", "decl", "toc") or zone == "decl" and h1_count):
             return "ack_heading", "“致谢”"
+        # 英语专业的论文写成“Acknowledgements”：和“References”一样，正文之后居中或套标题样式的才算
+        if re.fullmatch(r"acknowledge?ments?", c.lower().replace(" ", "")) and h1_count and (f.center or f.level or f.heading_look):
+            return "ack_heading", "“致谢”（Acknowledgements）"
 
         # —— 前置部分 ——
         if zone == "cover" and has_front:
@@ -711,6 +741,12 @@ def detect(doc, blocks, forced=None):
             return "equation", "独立公式"
         if not f.img and xf.EQ_NUM.match(f.text.strip()):
             return "equation", "行末带编号的公式"
+        # 单独居中的一行“应收账款周转率 = 营业收入 ÷ 应收账款平均余额”：没写编号的文字公式（规范：公式另起一行居中）。
+        # 当正文排会改成首行缩进、两端对齐；按公式排，编号栏留空，报告提示补编号
+        if not f.img and not f.math and f.center and not f.level and zone in ("body", "appendix") and len(n) <= 80 \
+                and re.search(r"[^\s=＝]\s*[=＝]\s*[^\s=＝]", f.text) and n[-1] not in END_PUNCT + "：:，," \
+                and not xf.CAPTION_RE.match(f.text) and not re.search(r"[。；;！？，：]", n):
+            return "equation", "⚠ 单独居中、带等号的一行：按没写编号的文字公式排"
         if f.img and len(n) <= 6 and not (f.level and n):
             return "figure", "图片"
         if pj is not None and blocks[pj].role == "figure" and re.match(r"^[(（][a-zA-Z\d][)）]", n) and len(n) <= 40:
@@ -757,7 +793,8 @@ def detect(doc, blocks, forced=None):
         if pj is not None and blocks[pj].kind == "tbl" and blocks[pj].role == "tbl" and f.size is not None and f.size <= 9 and len(n) <= 200 \
                 and not f.img and not f.math:
             return "tbl_note", "表格下方的小号字"
-        if pj is not None and (blocks[pj].kind == "tbl" or blocks[pj].role in ("tbl_note", "figure", "fig_caption")
+        if pj is not None and (blocks[pj].kind == "tbl" and not xf.is_equation_table(blocks[pj].el)   # 公式下面的“注：”是正文
+                               or blocks[pj].role in ("tbl_note", "figure", "fig_caption")
                                or blocks[pj].why.startswith("⚠ 表题")) and NOTE_RE.match(n):
             return "tbl_note", "图表下方的注/来源"
         if pj is not None and (blocks[pj].role in ("tbl", "tbl_note")) and len(n) <= 120 and NOTE_MORE.match(n) and (

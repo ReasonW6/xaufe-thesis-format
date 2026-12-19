@@ -70,7 +70,7 @@ REFS = ["李航.统计学习方法[M].北京:清华大学出版社,2019.", "周�
         "Breiman L. Random forests[J]. Machine Learning, 2001, 45(1): 5-32.", "Chen T. XGBoost[C]. KDD, 2016: 785-794."]
 
 
-def draft(body, refs=REFS, appendix=None, decl=(), heads=True):
+def draft(body, refs=REFS, appendix=None, decl=(), heads=True, ack="致谢"):
     d = Document()
     for t in ("论文题目：客户流失预警研究", "学生姓名：张三", "学号：2301", "专业：软件工程", "班级：软件2301", "指导教师：李四", "完成日期：2027年5月8日"):
         d.add_paragraph(t)
@@ -89,7 +89,7 @@ def draft(body, refs=REFS, appendix=None, decl=(), heads=True):
         d.add_paragraph(t if re.match(r"\[\d+\]", t) else f"[{k}] {t}")
     if appendix:
         appendix(d)
-    d.add_paragraph("致谢")
+    center(d.add_paragraph(ack))
     d.add_paragraph("感谢老师。")
     return d
 
@@ -1079,6 +1079,74 @@ sub = lambda d: [p.find(W("pPr") + "/" + W("pStyle")).get(W("val")) for t, p in 
 nm = lambda d, s: next(x.name for x in d.styles if x.style_id == s)
 ok("再修一遍，附录小标题还是附录小标题", [nm(d2, x) for x in sub(d2)] == ["附录小标题"] * 2, [nm(d2, x) for x in sub(d2)])
 
+
+print("七之八、文学、英语、统计、会计案例稿")
+
+
+def b19(d):                    # 封面顶上一行写校名和论文类别，日期单独一行、没写“完成日期：”
+    ps = d.paragraphs
+    ps[0].insert_paragraph_before("西安财经大学本科毕业论文（设计）")
+    ps[6].text = "2027年5月"
+    d.add_heading("1.1 背景", 2)
+    d.add_paragraph("正文[1][2][3][4]。")
+
+
+d, rep, chk = fix(draft(b19))
+T = texts(d)
+ok("校名一行、单独一行的日期也认得出，封面换成模板版式", "封面换成学校 2027 届" in rep and "完成日期：2027年5月　　日" in T and "认不出的一行" not in rep, rep[-800:])
+d, rep, chk = fix(draft(lambda d: (d.paragraphs[0].insert_paragraph_before("西安财经大学本科毕业论文（设计）"),
+                                   d.paragraphs[1].insert_paragraph_before("学院：信息学院"), d.add_paragraph("正文[1][2][3][4]。"))))
+ok("真有模板没有的项时照旧保留原封面，提示里不误说没写“论文题目：”", "模板里没有的一项" in rep and "没写“论文题目：”" not in rep, rep[-600:])
+
+
+def b20(d):                    # 英语专业：正文是英文，“Table 3-1”“Figures …”这样引用，致谢写成 Acknowledgements
+    d.add_paragraph("Frost wrote about roads [1]. Table 3-1 lists the road images, and Table 3-2 lists the seasons [2].")
+    center(d.add_paragraph("Table 3-1 Road Images"))
+    tbl(d, (("Poem", "Year"), ("The Road Not Taken", "1916")))
+    d.add_paragraph("As Table 3-1 shows, roads mean choice; see also Table 1 of Orr (2015) [3].")
+    center(d.add_paragraph("Table 3-2 Seasons"))
+    tbl(d, (("Season", "Poem"), ("Autumn", "After Apple-Picking")))
+    d.add_paragraph("Tables 3-1 and 3-2 together show the pattern [4].")
+
+
+d, rep, chk = fix(draft(b20, ack="Acknowledgements"))
+T = texts(d)
+ok("英文正文里的 Table 3-1 跟着图表题改成全文顺序编号，别人论文里的 Table 1 不动",
+   has(d, "Table 1 lists the road images, and Table 2 lists") and has(d, "As Table 1 shows") and has(d, "Table 1 of Orr")
+   and has(d, "Tables 1 and 2 together") and {"表1 Road Images", "表2 Seasons"} <= set(T), T)
+ok("Acknowledgements 认作致谢，换成“致　谢”，排在最后", "致　谢" in T and "Acknowledgements" not in T and T.index("致　谢") > T.index("参考文献"), T)
+ok("自检认英文的“Table 1”引用，不报先文后表、不报丢了 Acknowledgements", "先文后表" not in chk and "用表交待" not in chk and "内容缺失" not in chk, chk[-800:])
+
+
+def b21(d):                    # 会计稿：单独居中的一行文字公式，没写编号
+    d.add_paragraph("应收账款周转率的计算公式为：")
+    center(d.add_paragraph("应收账款周转率 = 营业收入 ÷ 应收账款平均余额"))
+    center(d.add_paragraph("注：以下均取平均值，结果=近似值"))
+    d.add_paragraph("由此可见周转率在下降[1][2][3][4]。")
+
+
+d, rep, chk = fix(draft(b21))
+eqs = [p for t, p in paras(d) if p.find(".//" + M("oMath")) is not None]
+ok("单独居中带等号的一行按公式排（居中），提示补编号；带逗号的说明句不当公式",
+   len(eqs) == 1 and "营业收入" in "".join(x.text or "" for x in eqs[0].iter(M("t"))) and "没有编号" in rep
+   and has(d, "注：以下均取平均值，结果=近似值"), rep[-600:])
+
+
+def b22(d):                    # “一、/（一）/1.”编号，三级标题“1.”没加粗
+    for t, bold in (("一、绪论", True), ("（一）研究背景", True), ("背景正文，说明研究的现实背景和意义所在，篇幅较长[1]。", False),
+                    ("（二）国内外研究现状", True), ("1.国外研究现状", False), ("国外研究起步较早，学者们从多个角度做了研究[2]。", False),
+                    ("2.国内研究现状", False), ("国内学者多结合具体企业进行研究，提出了不少建议[3]。", False),
+                    ("（三）研究方法", True), ("本文采用以下方法：", False), ("1.文献研究法", False), ("2.案例分析法", False),
+                    ("二、结论", True), ("结论正文，总结全文的主要发现和不足之处[4]。", False)):
+        p = d.add_paragraph(t)
+        p.runs[0].bold = bold
+
+
+d, rep, chk = fix(draft(b22, heads=False))
+T = texts(d)
+ok("没加粗的“1.国外研究现状”认作三级标题；冒号后面的短列项照旧是正文",
+   {"1.2.1国外研究现状", "1.2.2国内研究现状"} <= set(T) and "1.文献研究法" in T and "2.案例分析法" in T, T)
+
 print("十、再修一遍，结果不变")
 
 
@@ -1110,7 +1178,8 @@ def first_diff(x, y):
 
 for name, body, kw in (("编号和表注", b3, {}), ("文献", b5, {}), ("宽表和图", b6, {}), ("段落", b7, {}), ("附录", b1, {"appendix": app}), ("理工科", b8, {}), ("Word 编号", b10, {}),
                        ("回归表和变量", b11, {"heads": False}), ("代码和并排图", b12, {"heads": False}), ("法学稿", b13, {"heads": False}), ("问卷财务稿", b14, {"heads": False}),
-                       ("伪代码后的标题", b15, {"heads": False}), ("标题间隔", b17, {"heads": False})):
+                       ("伪代码后的标题", b15, {"heads": False}), ("标题间隔", b17, {"heads": False}), ("封面校名和日期", b19, {}),
+                       ("英语专业稿", b20, {"ack": "Acknowledgements"}), ("居中的文字公式", b21, {}), ("没加粗的三级标题", b22, {"heads": False})):
     d1, _, _ = fix(draft(body, **kw))
     one = os.path.join(TMP, "one.docx")
     d1.save(one)

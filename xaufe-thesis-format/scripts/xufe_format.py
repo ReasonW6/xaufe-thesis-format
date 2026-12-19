@@ -1804,6 +1804,19 @@ def _text_paras(doc, blocks, skip):
 
 _SEQ_FIELD = re.compile(r"^\s*SEQ\b", re.I)
 _LIST_SEP = r"\s*(?:[、,，和与及或至到~～—–]|以及)\s*"
+_LIST_SEP_EN = r"\s*(?:,|and|or|&|to|-|–)\s*"
+# 英语专业论文的英文正文：“Table 2”“Figures 3 and 4”“Fig. 5”。图题已改成“图N”“表N”，这些引用跟着改编号
+EN_FIG_TBL = r"(?<![A-Za-z])(?:Figures?|Figs?\.?|Tables?|Tabs?\.?)(?=[\s　]*\d)"
+
+
+def _en_others(label, text, end):
+    """“Table 1 of Chen (2019)”“Figure 2 in Smith”：英文写的别人论文里的图表，编号不改。"""
+    return label not in ("图", "表") and re.match(r"\s*(?:of|in|from)\s+(?:[A-Z][a-z]|the\s+(?:original|cited))", text[end:]) is not None
+
+
+def en_kind(label):
+    """图表引用的标签 → “图”/“表”：“图”“Figure”“Fig.”是图，“表”“Table”是表。"""
+    return "图" if label[0] in "图Ff" else "表"
 
 
 def _field_codes(p):
@@ -1938,22 +1951,27 @@ def sequential_numbers(doc, blocks, rep):
     for x in reversed(put):
         replace_span(*x)
     # “图2-1”“图2-1、2-2”“图2-1～图2-3”；公式的引用“式（2-1）”“模型（2-1）”“（2-1）”“式2-1”：括号里的编号对得上才改
-    ref = re.compile(r"(图|表)[\s　]*(%s)(?![\d\.\-－])|[（(]\s*(%s)(?=\s*[)）])|(?<=式)\s*(%s)(?![\d\.\-－])"
-                     % (CHAP, CHAP, CHAP))
+    ref = re.compile(r"(图|表|%s)[\s　]*(%s)(?![\d\.\-－])|[（(]\s*(%s)(?=\s*[)）])|(?<=式)\s*(%s)(?![\d\.\-－])"
+                     % (EN_FIG_TBL, CHAP, CHAP, CHAP))
     more = re.compile(_LIST_SEP + r"(%s)(?![\d\.\-－])" % CHAP)
+    more_en = re.compile(_LIST_SEP_EN + r"(%s)(?![\d\.\-－])" % CHAP)
     paras, save = _text_paras(doc, blocks, {el for el, _ in items})
     n = 0
     for p in paras:
         t, hits = para_text(p), []
         for m in ref.finditer(t):
             g = m.lastindex
-            hits.append((m.start(g), m.end(g), (m.group(1) or "式", m.group(g))))
-            x = more.match(t, m.end()) if m.group(1) else None
+            if m.group(1) and _en_others(m.group(1), t, m.end()):
+                continue
+            kind = en_kind(m.group(1)) if m.group(1) else "式"     # 英文正文里的“Table 2-1”“Figure 3-2”也跟着改
+            hits.append((m.start(g), m.end(g), (kind, m.group(g)), m.start()))
+            nxt = (more if m.group(1) in ("图", "表") else more_en) if m.group(1) else None
+            x = nxt.match(t, m.end()) if nxt else None
             while x:
-                hits.append((x.start(1), x.end(1), (m.group(1), x.group(1))))
-                x = more.match(t, x.end())
-        for a, z, key in sorted(set(hits), reverse=True):
-            if key in new and not (key[0] != "式" and others_label(t, t.rfind(key[0], 0, a), z, rep)):
+                hits.append((x.start(1), x.end(1), (kind, x.group(1)), m.start()))
+                x = nxt.match(t, x.end())
+        for a, z, key, at in sorted(set(hits), reverse=True):
+            if key in new and not (key[0] != "式" and others_label(t, at, z, rep)):
                 replace_span(p, a, z, new[key])
                 n += 1
     save()
@@ -1977,21 +1995,25 @@ def _renumber_skips(doc, blocks, found, rep):
         maps[kind] = {x: str(k + 1) for k, x in enumerate(nums)}
     if not maps:
         return False
-    rx = re.compile(r"(?<!录\d)(?<!录)(图|表)[\s　]*(\d{1,3})(?![\d.．\-－年月%％])|(?<=[式程型])[\s　]*[（(]\s*(\d{1,3})(?=\s*[)）])")
+    rx = re.compile(r"(?<!录\d)(?<!录)(图|表|%s)[\s　]*(\d{1,3})(?![\d.．\-－年月%%％])|(?<=[式程型])[\s　]*[（(]\s*(\d{1,3})(?=\s*[)）])"
+                    % EN_FIG_TBL)
     more = re.compile(_LIST_SEP + r"(\d{1,3})(?![\d.．\-－年月%％个张幅])")
+    more_en = re.compile(_LIST_SEP_EN + r"(\d{1,3})(?![\d.．\-－])")
     paras, save = _text_paras(doc, [b for b in blocks if b.zone != "appendix"], {el for el, _, _, _ in found})
     cites = []
     for p in paras:
         t, hits = para_text(p), []
         for m in rx.finditer(t):
             g = m.lastindex
-            if m.group(1) and others_label(t, m.start(), m.end(), rep):
+            if m.group(1) and (others_label(t, m.start(), m.end(), rep) or _en_others(m.group(1), t, m.end())):
                 continue
-            hits.append((m.start(g), m.end(g), m.group(1) or "式", m.group(g)))
-            x = more.match(t, m.end()) if m.group(1) else None
+            kind = en_kind(m.group(1)) if m.group(1) else "式"      # 英文正文里的“Table 2”“Figures 3 and 4”也跟着改
+            hits.append((m.start(g), m.end(g), kind, m.group(g)))
+            nxt = (more if m.group(1) in ("图", "表") else more_en) if m.group(1) else None
+            x = nxt.match(t, m.end()) if nxt else None
             while x:
-                hits.append((x.start(1), x.end(1), m.group(1), x.group(1)))
-                x = more.match(t, x.end())
+                hits.append((x.start(1), x.end(1), kind, x.group(1)))
+                x = nxt.match(t, x.end())
         cites.append((p, sorted(set(hits), reverse=True)))
     for kind in list(maps):              # 正文提到了题注里没有的编号：可能有题注没认出来，贸然重排会对错号
         lost = sorted({int(old) for _, hits in cites for _, _, k, old in hits if k == kind and old not in maps[kind]})

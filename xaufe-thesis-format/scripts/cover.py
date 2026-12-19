@@ -251,9 +251,18 @@ def arabic_date(s):
     return f"{year}年" + "".join(f"{xf.cn_int(v)}{u}" for v, u in ((m.group(2), "月"), (m.group(3), "日")) if v)
 
 
+# 封面顶上的校名、论文类别写在一行里：“西安财经大学本科毕业论文（设计）”。模板里是校徽加“本科毕业论文(设计)”，重排时换成模板的
+_HEADER = re.compile(r"^(?:西安财经大学)?(?:本科)?毕业(?:论文|设计)(?:[（(]?设计[)）]?)?(?:模板)?$")
+# 没写“完成日期：”、单独一行的日期（“2027年5月”“二〇二七年五月”“2027.5”）
+_BARE_DATE = re.compile(r"^(?:\d{4}|[〇○ΟO零一二三四五六七八九]{4})\s*年\s*(?:[\d一二三四五六七八九十]{1,3}\s*月\s*(?:[\d一二三四五六七八九十]{1,3}\s*日)?)?$"
+                        r"|^\d{4}[./-]\d{1,2}(?:[./-]\d{1,2})?$")
+
+
 def parse(blocks):
     """从封面块里读出题目、姓名等。读不准（有认不出的文字、文本框里有字等）时返回 (None, 原因)。"""
     meta, in_title, title_parts = {}, False, []
+    has_title = any(b.role == "cover_title" or any(_FIELD_RE[0][1].match(x.replace("　", " ").strip()) for x in _lines(b))
+                    for b in blocks if b.kind in ("p", "tbl"))
     for b in blocks:
         if b.kind not in ("p", "tbl"):
             return None, "封面上有认不出的对象"
@@ -268,7 +277,11 @@ def parse(blocks):
                 title_parts.append(t)
                 in_title = False
                 continue
-            if n in _FIXED:
+            if n in _FIXED or _HEADER.match(n):
+                in_title = False
+                continue
+            if _BARE_DATE.match(n) and "date" not in meta:
+                meta["date"] = n
                 in_title = False
                 continue
             sub = xf.SUBTITLE.match(t)
@@ -300,7 +313,7 @@ def parse(blocks):
                     if not _PLACEHOLDER.match(n):
                         title_parts.append(t)
                     continue
-                hint = "" if title_parts or "title" in meta else \
+                hint = "" if title_parts or "title" in meta or has_title else \
                     "；封面上没写“论文题目：”，这一行要是题目，用 --set 编号=cover_title 指定后重跑"
                 return None, f"封面上有认不出的一行“{n[:16]}”{hint}"
     if not title_parts and "title" not in meta and not any(k in meta for k, _ in INFO_FIELDS):

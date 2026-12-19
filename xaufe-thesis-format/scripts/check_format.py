@@ -456,10 +456,32 @@ def label_no(s):
     return int(s) if s.isdigit() else re.sub(r"^([A-Z])(?=\d)", r"\1-", re.sub(r"[.．－—–]", "-", s))
 
 
+# 英语专业论文的英文正文写“As Table 1 shows”“see Figures 2 and 3”：图题已改成“图1”“表1”，正文里的英文说法也算引用
+EN_CITE = re.compile(r"(?<![A-Za-z])(Figures?|Figs?\.?|Tables?|Tabs?\.?)\s*(\d+(?:[.\-－—–]\d+)?)(?![\d.])"
+                     r"((?:\s*(?:,|，|and|&|to|-|–)\s*\d+(?![\d.]))*)")
+
+
 def figure_table_mentions(text):
     """一段正文里按编号提到的图表：{(附录号或"", "图"/"表", 编号)}。
-    “图1、2”“图1和图2”“图1～图3”都认；“图12”不会算成“图1”；“附录1表1”不算正文的“表1”。"""
+    “图1、2”“图1和图2”“图1～图3”都认；“图12”不会算成“图1”；“附录1表1”不算正文的“表1”。
+    英文写的“Table 1”“Figures 2 and 3”“Tables 1-3”也认。"""
     out = set()
+    for m in EN_CITE.finditer(text):
+        kind = "图" if m.group(1)[0] in "Ff" else "表"
+        rng = re.fullmatch(r"(\d+)[\-－—–](\d+)", m.group(2))
+        if m.group(1).rstrip(".").endswith("s") and rng and int(rng.group(1)) < int(rng.group(2)) <= int(rng.group(1)) + 50:
+            out.update(("", kind, x) for x in range(int(rng.group(1)), int(rng.group(2)) + 1))   # “Tables 1-3”是范围
+            n = int(rng.group(2))
+        else:
+            n = label_no(m.group(2))
+            out.add(("", kind, n))
+        for sep, k in re.findall(r"(,|，|and|&|to|-|–)\s*(\d+)", m.group(3)):
+            k = int(k)
+            if sep in ("to", "-", "–") and isinstance(n, int) and n < k <= n + 50:
+                out.update(("", kind, x) for x in range(n + 1, k + 1))
+            else:
+                out.add(("", kind, k))
+            n = k
     for m in CITE_LABEL.finditer(text):
         app, kind, n = m.group(1) or "", m.group(2), label_no(m.group(3))
         out.add((app, kind, n))
@@ -920,12 +942,12 @@ def check(path, pdf=None, orig=None):
                 zone = "toc"
             elif zone in ("zh", "en", "toc", "front") and is_h1(el, t):
                 zone = "body"
-            elif n == "参考文献":
+            elif n == "参考文献" or zone in ("body", "appendix") and n.lower() in ("references", "bibliography"):
                 zone = "refs"
             elif APPX.match(n):
                 zone = "appendix"
-            elif n == "致谢":
-                zone = "ack"
+            elif n == "致谢" or zone in ("body", "refs", "appendix") and re.fullmatch(r"acknowledge?ments?", n.lower()):
+                zone = "ack"   # 英语专业论文的“Acknowledgements”也是致谢（按规范应写“致　谢”，下面会报）
             elif "独创性" in n and "声明" in n:
                 zone = "decl"
         zones.append(zone)
@@ -1196,7 +1218,8 @@ def check(path, pdf=None, orig=None):
                         if z == "body" and re.search(r"[（(]\d+[.\-－—–]\d+[)）]\s*$", lt):
                             c.bad(where + "公式", f"编号“{lt.strip()[-8:]}”是分章编号：规范要求全文顺序编号（1）（2）…")
                         elif not re.search(r"[（(](附录\d+-)?\d+[)）]", lt):
-                            c.bad(where + "公式", "没有编号（规范：公式按全文顺序编号（1）（2）…，放在右边行末）")
+                            mt = norm("".join(x.text or "" for x in mp.iter(q("m:t")))) if mp is not None else ""
+                            c.bad(f"[{z}]公式“{mt[:14]}”" if mt else where + "公式", "没有编号（规范：公式按全文顺序编号（1）（2）…，放在右边行末）")
                 continue
             if fig_table(el):   # 并排的图（各自有图题）
                 paras = [p for tc in el.iter(W + "tc") for p in tc.findall(W + "p")]
@@ -1513,7 +1536,9 @@ def check(path, pdf=None, orig=None):
                 c.check_para(el, where, jc="both", line=400, rule=["exact", "atLeast"] if has_math else "exact",
                              first=None if el.find(W + "pPr/" + W + "numPr") is not None else 2)
         elif z == "refs":
-            if n == "参考文献":
+            if n.lower() in ("references", "bibliography"):
+                c.bad(where, f"参考文献的标题应写作“参考文献”（三号黑体居中），实际 {t.strip()!r}")
+            elif n == "参考文献":
                 if t.strip() != n:
                     c.bad(where, f"“参考文献”四个字之间不加空格，实际 {t.strip()!r}")
                 c.check_font(el, where, HEI, None, 16)
@@ -1531,7 +1556,9 @@ def check(path, pdf=None, orig=None):
                 c.check_font(el, where, SONG, TNR, 10.5)
                 c.check_para(el, where, line=400, rule="exact")
         elif z == "ack":
-            if n == "致谢":
+            if re.fullmatch(r"acknowledge?ments?", n.lower()):
+                c.bad(where, f"致谢的标题应写作“致　谢”（三号黑体居中，字间空一格），实际 {t.strip()!r}")
+            elif n == "致谢":
                 if re.fullmatch(r"致[ \u00a0]{1,2}谢", t.strip()):
                     c.notes.append("“致谢”两字之间是半角空格（学校模板也是这样）：规范写的是“字间空一格”，按一个汉字宽的全角空格更准")
                 elif t.strip() != "致　谢":
@@ -2207,7 +2234,7 @@ def check(path, pdf=None, orig=None):
         # 还有空白时抹掉，免得把题名开头的年份（“图3-1 2014—2020年……”）也当成编号
         no = r"(?:[A-Z][.\-－—–]?)?\d+(?:[.\-－—–]\d+)?"
         numbers = re.compile(rf"附\s*录\s*(?:\d{{1,2}}|[A-Z](?![A-Za-z])|[一二三四五六七八九十]+(?![般些样个种]))?\s*[-－]?\s*(?=续?[图表]\s*{no})|"
-                             rf"(?<=[图表])\s*{no}(?:\s*(?:[、,，和与及至到~～]|以及)\s*{no}(?![\d年月%％个]))*|"
+                             rf"(?<=[图表])\s*{no}(?:\s*(?:[、,，和与及至到~～&]|以及|and|to)\s*{no}(?![\d年月%％个]))*|"
                              rf"(?<=附录)\s*(?:\d{{1,2}}|[A-Z](?![A-Za-z])|[一二三四五六七八九十](?![般些样个种]))|"
                              rf"[（(]\s*(?:附录\d+[-－])?{no}\s*[)）]|(?<=式)\s*{no}|"
                              r"(?<=\S第)\s*(?:\d{1,2}|[一二三四五六七八九十]{1,3})(?:\s*[、，,和与及至到~～\-—–]\s*(?:第\s*)?(?:\d{1,2}|[一二三四五六七八九十]{1,3}))*\s*(?=章)|"
@@ -2221,7 +2248,7 @@ def check(path, pdf=None, orig=None):
             s = re.sub(r"(?<!附录)附(?=[图表]\s*[A-Z]?[\-－.．]?\d)", "", s)                   # “附表1”改成了“附录2表1”
             s = re.sub(r"(?<=[。；;])\s*(?:附注|注)\s*[:：]", "说明：", s)                       # 表注中间的“注：”
             s = cites.sub("", s)      # 文献可能按引用先后重排，序号不比（引用还指不指原来那一条，下面另查）
-            s = re.sub(r"(?<![A-Za-z])(Figure|Fig\.?|Table|Tab\.?)\s*(?=\d)", en_label, s, flags=re.I)
+            s = re.sub(r"(?<![A-Za-z])(Figures?|Figs?\.?|Tables?|Tabs?\.?)\s*(?=\d)", en_label, s, flags=re.I)
             return norm(numbers.sub("", label.sub("图", cn_no.sub("", s))))
         plain = lambda s: re.sub(r"[\u0302-\u0304\u0307\u0308Σσ∑∏∫√]", "", unicodedata.normalize("NFD", s))   # 求和号、帽子在公式里是结构，不是文字
         unify = lambda s: re.sub(r"[\^_{}()（）\[\]|]", "", re.sub(
@@ -2268,7 +2295,8 @@ def check(path, pdf=None, orig=None):
             if re.search(r"[〇○零一二三四五六七八九]{4}年", t) and len(t) <= 20 or re.fullmatch(
                     r"[（(【]?(?:[一二三四五六\d]{1,2}[)）、.．])?(?:[中英外]文|国内|国外|著作|专著|期刊|论文|网络|电子|其他|主要)+(?:参考)?(?:文献|资料|类|部分)+[)）】]?[:：]?", t):
                 continue   # 封面的汉字日期改成阿拉伯数字；参考文献里“中文文献”这类分组小标题，按引用先后重排后去掉
-            if "更新域" in t or cover_placeholder.search(t) or t.lower() in ("references", "bibliography"):
+            if "更新域" in t or cover_placeholder.search(t) or t.lower() in ("references", "bibliography") \
+                    or re.fullmatch(r"acknowledge?ments?", t.strip().lower()):   # 换成了“参考文献”“致　谢”
                 continue
             if probe and probe not in out_text:
                 missing.append(t[:30])
