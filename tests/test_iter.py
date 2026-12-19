@@ -913,6 +913,30 @@ def comment_at(d, cid):
 at = {c.text: comment_at(d, c.comment_id) for c in d.comments}
 ok("批注落在删掉的空行、旧目录、旧封面上时不丢", at.get("目录太短") == "目　　录" and at.get("表1 的作用是什么？") == "表" and at.get("题目再斟酌", "没了") != "没了", at)
 
+print("七之九、目录、正文前不补空白页")
+sys.path.insert(0, S)
+import word_tools as wt  # noqa: E402
+
+d, _, _ = fix(draft(lambda d: d.add_paragraph("正文[1][2][3][4]。")))
+T, n_para = texts(d), len(list(d.element.body.iter(W("p"))))
+holders = wt._sect_paras(d)
+for p in holders[1:3]:               # 照 v1.0.2 的做法，在目录、正文前各补一个空白页
+    sect = p.find(W("pPr") + "/" + W("sectPr"))
+    a, b = d.add_paragraph()._p, d.add_paragraph()._p
+    a.get_or_add_pPr().append(a.makeelement(W("pageBreakBefore"), {}))
+    b.get_or_add_pPr().append(sect)
+    p.addnext(a)
+    a.addnext(b)
+old = os.path.join(TMP, "pad.docx")
+d.save(old)
+chk = run("check_format.py", old)
+ok("自检提醒旧版补的空白页，不再要求正文落在第奇数张", "有 2 个空白页" in chk and "奇数页[" not in chk, chk[-700:])
+dd = Document(old)
+ok("刷新时去掉旧版补的空白页，别的不变", wt._unpad(dd) == 2 and len(list(dd.element.body.iter(W("p")))) == n_para and texts(dd) == T
+   and len(wt._sect_paras(dd)) == len(holders) and wt._unpad(dd) == 0)
+d2, _, chk = fix(Document(old))
+ok("把带空白页的旧成品重新修正，空白页也去掉", wt._unpad(d2) == 0 and "个空白页" not in chk and len(list(d2.element.body.iter(W("p")))) == n_para)
+
 print("八、自检：写法不同但合规的不报，规范点名的错误要报")
 fix(draft(b3))
 good = os.path.join(TMP, "good.docx")

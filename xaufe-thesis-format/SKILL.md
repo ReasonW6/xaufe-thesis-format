@@ -20,7 +20,7 @@ description: 西安财经大学（西财 / XUFE）本科毕业论文（设计）
 
 **开工前先检查环境**：当前目录切到用户的工作区（放论文的文件夹），用本 skill 的完整路径运行 `python <skill 目录>/scripts/check_env.py`。它检查 Python、`python-docx`、`lxml`、PDF 库（`pypdfium2` 或 `pymupdf`）、`pillow` 和 Word / LibreOffice；缺的 Python 依赖自动装进当前目录下的 `.xaufe-deps` 文件夹（不动系统 Python；系统里已有的包优先用，`.xaufe-deps` 只补缺的），Word、LibreOffice 只检查不安装。退出码 0 才往下做；装不上（没联网、没有 pip）或导入出错时，把它打印的处理办法告诉用户。各脚本按当前目录及其上级目录找 `.xaufe-deps`，所以后面的脚本也都在这个工作区里运行（下文的 `scripts/…` 都指本 skill 目录下的脚本）。
 
-依赖：Python 3 + `python-docx`、`lxml`；自检里的 PDF 检查和 `--pad-odd` 要 `pypdfium2` 或 `pymupdf` 之一，预览图另外要 `pillow`，没有时会跳过并提示。Windows 上若装了 Word，`word_tools.py` 会用它更新目录页码、给跨页表格加续表并导出 PDF 预览；没有 Word 时改用 LibreOffice 排版算出目录页码、写进 docx（见下文“没有 Word 时”）。
+依赖：Python 3 + `python-docx`、`lxml`；自检里的 PDF 检查要 `pypdfium2` 或 `pymupdf` 之一，预览图另外要 `pillow`，没有时会跳过并提示。Windows 上若装了 Word，`word_tools.py` 会用它更新目录页码、给跨页表格加续表并导出 PDF 预览；没有 Word 时改用 LibreOffice 排版算出目录页码、写进 docx（见下文“没有 Word 时”）。
 
 ## 任务一：修正已有论文
 
@@ -77,10 +77,10 @@ python scripts/fix_thesis.py 论文.docx -o 论文_格式修正.docx [--set 57=h
 **4. 更新目录并目检。**
 
 ```bash
-python scripts/word_tools.py refresh 论文_格式修正.docx --pad-odd --pdf 预览.pdf --preview 预览目录
+python scripts/word_tools.py refresh 论文_格式修正.docx --pdf 预览.pdf --preview 预览目录
 ```
 
-`--pad-odd` 让目录、正文落在奇数页（规范要求，双面打印时在右手页）：需要时在前一部分末尾补一个空白页（空白页带着上一部分的页码，属正常），重跑时会先撤掉旧的补页再判断。`refresh` 只更新目录和编号/引用类的域（SEQ、STYLEREF、REF、PAGEREF、NOTEREF），不碰 TITLE、AUTHOR、DATE 这类会把封面内容换掉的域。
+规范说目录、正文“从奇数页起排”，按页码算：两部分的页码各自从 1 编起就是，不在前面补空白页；以前的版本补过的空白页，`refresh` 会去掉。`refresh` 只更新目录和编号/引用类的域（SEQ、STYLEREF、REF、PAGEREF、NOTEREF），不碰 TITLE、AUTHOR、DATE 这类会把封面内容换掉的域。
 
 用 Word 时，`refresh` 还会找出跨页的表格：在换页处拆开，下一页加“续表N”（附录里是“附录1续表N”）并重复表头。纵向合并的一组太长、只能从中间拆开时，续表里把合并的文字再写一遍。重跑时先把旧的续表并回去，再按新版面判断，所以用户改过内容后再跑一次就行。不想要这一步时加 `--no-continued`。
 
@@ -108,7 +108,7 @@ python scripts/check_format.py 论文_格式修正.docx --pdf 预览.pdf --orig 
 
 这些要么需要改内容、要么判断不了，脚本只在报告里提示。用户要求时你可以帮忙，但要先说明会改到内容：
 
-- **内容再改之后**：目录页码和奇数页补页都按当时的版面算，用户之后再增删内容，要提醒对方在 Word 里更新目录、确认目录和正文仍在右手页（或把改后的稿子重新过一遍任务一）。
+- **内容再改之后**：目录页码按当时的版面算，用户之后再增删内容，要提醒对方在 Word 里更新目录（或把改后的稿子重新过一遍任务一）。
 - **公式编号**：文字公式行末没写编号的，转成 Word 公式后编号栏留空，报告会提示补编号（脚本不替用户编号，免得和正文里的“式（n）”对不上）。
 - **MathType 公式**：原样保留，不转换。
 - **写在同一行的两个图题**（“图2-1 登录页面　　图2-2 注册页面”）：上面一段正好有同样多的图片时，改成并排图，图题落在各自的图下方，编号分别改。图片数对不上时只改编号。
@@ -129,7 +129,7 @@ python scripts/check_format.py 论文_格式修正.docx --pdf 预览.pdf --orig 
 
 ```bash
 python scripts/build_thesis.py 内容.md -o 论文.docx
-python scripts/word_tools.py refresh 论文.docx --pad-odd --pdf 预览.pdf --preview 预览目录
+python scripts/word_tools.py refresh 论文.docx --pdf 预览.pdf --preview 预览目录
 python scripts/check_format.py 论文.docx --pdf 预览.pdf
 ```
 
@@ -168,14 +168,14 @@ Markdown 里写 `![图题](fig.png){width=12cm}`，`{width=}` 等于出图宽度
 
 把 `assets/xufe-thesis-template.docx` 复制给用户（复制，不要让用户直接改技能目录里的文件）。告诉用户用法：直接替换文字；新段落用“论文正文”样式，标题用“标题 1 / 2 / 3”，图题表题用“题注”，参考文献用“参考文献条目”；表注用“表注”，图片段落用“图片”，表格和公式复制模板里现成的改（Word 新插入的表格是全框线）；封面题目写不下就接着填第二行，有副标题填在第三行（前面加“——”）；脚注用 Word 的“引用 → 插入脚注”（Word 会把页底的注号也设成上角标，只有 4.6 磅：选中它按 Ctrl+Shift+= 取消，或写完过一遍任务一）。写完后在目录上右键 → 更新域 → 更新整个目录。模板里的说明文字本身就是规范要点。
 
-标题编号是手打的文字（1、1.1、1.1.1），新增一章时自己写编号；新增的“标题 1”不会自动另起一页。写完的稿子还可以再过一遍任务一，编号、分页和写作过程中带进来的格式问题都会统一掉，也会把目录、正文排到奇数页（模板本身的正文没有排在奇数页，靠这一步补页）。
+标题编号是手打的文字（1、1.1、1.1.1），新增一章时自己写编号；新增的“标题 1”不会自动另起一页。写完的稿子还可以再过一遍任务一，编号、分页和写作过程中带进来的格式问题都会统一掉。
 
 ## 没有 Word 时
 
 `word_tools.py refresh` 找不到 Word 时：
 
-- **有 LibreOffice**（Linux/macOS 常见）：用它只读排版，算出目录条目和页码，再用 python-docx 写进 docx 的目录（目录域保留，Word 里仍可更新）；`--pad-odd` 也按它的排版补页。docx 交出去就是完整的，不需要用户再操作。LibreOffice 和 Word 的排版偶有一两行的差别，交付时提醒用户：Word 打开若提示“更新域”选“是”，打印前翻一下目录、正文是否在右手页。跨页表格不会加“续表N”（表头行已标成“重复标题行”，Word / WPS 会在下一页自动重复表头），有很长的表格时告诉用户这一点。
-- **没有 LibreOffice**：只能在文档里标记“打开时更新域”，目录还是占位文字，`check_format` 会在“提醒”里列出。必须明确告诉用户：用 Word 打开时选“是”更新域，或在目录上右键 → 更新域 → 更新整个目录（WPS 同理）；奇数页也没法自动判断，请对方打印前自己看。同时没法出预览，如实告知你没能目检。
+- **有 LibreOffice**（Linux/macOS 常见）：用它只读排版，算出目录条目和页码，再用 python-docx 写进 docx 的目录（目录域保留，Word 里仍可更新）。docx 交出去就是完整的，不需要用户再操作。LibreOffice 和 Word 的排版偶有一两行的差别，交付时提醒用户：Word 打开若提示“更新域”选“是”，打印前对一下目录页码。跨页表格不会加“续表N”（表头行已标成“重复标题行”，Word / WPS 会在下一页自动重复表头），有很长的表格时告诉用户这一点。
+- **没有 LibreOffice**：只能在文档里标记“打开时更新域”，目录还是占位文字，`check_format` 会在“提醒”里列出。必须明确告诉用户：用 Word 打开时选“是”更新域，或在目录上右键 → 更新域 → 更新整个目录（WPS 同理）。同时没法出预览，如实告知你没能目检。
 
 ## 参考资料
 

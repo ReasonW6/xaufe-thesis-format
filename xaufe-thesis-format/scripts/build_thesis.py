@@ -731,7 +731,7 @@ def main():
         fh.write(report)
     print(report)
     print(f"已输出：{a.output}")
-    print("下一步：python word_tools.py refresh <输出文件> --pad-odd --pdf <x.pdf> --preview <目录>  （生成目录页码并预览）")
+    print("下一步：python word_tools.py refresh <输出文件> --pdf <x.pdf> --preview <目录>  （生成目录页码并预览）")
     return 0
 
 

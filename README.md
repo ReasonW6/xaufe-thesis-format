@@ -38,7 +38,7 @@
    python -m pip install python-docx lxml pypdfium2 pillow
    ```
 
-   `pypdfium2`、`pillow` 是可选的（预览图、PDF 自检、奇数页补页用）。也可以在你放论文的文件夹里运行 `python <skills 目录>/xaufe-thesis-format/scripts/check_env.py`：它会检查环境，缺的依赖装进这个文件夹下的 `.xaufe-deps`，不动系统 Python，系统里已经装好的包照常优先用。AI 助手每次开工前也会先跑一遍它。
+   `pypdfium2`、`pillow` 是可选的（预览图、PDF 自检用）。也可以在你放论文的文件夹里运行 `python <skills 目录>/xaufe-thesis-format/scripts/check_env.py`：它会检查环境，缺的依赖装进这个文件夹下的 `.xaufe-deps`，不动系统 Python，系统里已经装好的包照常优先用。AI 助手每次开工前也会先跑一遍它。
 
 4. **检查**：运行下面的命令，能打印出帮助说明就装好了：
 
@@ -57,7 +57,7 @@
 ## 运行依赖
 
 - Python 3，以及 `python-docx`、`lxml`（必需）。
-- PDF 库 `pypdfium2` 或 `pymupdf`，二选一（可选）：用于 PDF 自检和奇数页补页；生成预览图还要 `pillow`。没有时会跳过并提示。推荐 `pypdfium2`：新版 `pymupdf` 会连带装上几百 MB 的依赖。
+- PDF 库 `pypdfium2` 或 `pymupdf`，二选一（可选）：用于 PDF 自检；生成预览图还要 `pillow`。没有时会跳过并提示。推荐 `pypdfium2`：新版 `pymupdf` 会连带装上几百 MB 的依赖。
 - Microsoft Word（Windows，可选，推荐）：用它更新目录页码、导出 PDF、给跨页表格加“续表”。没有 Word 时用 LibreOffice 排版、算出目录页码写进 docx。两样都没有时，目录是占位文字，需要用 Word 打开后选“更新域”。
 
 ## 怎么用
@@ -77,13 +77,13 @@ AI 助手会选对流程、跑脚本、看成品，再把结果和需要你手�
 cd <skills 目录>/xaufe-thesis-format/scripts
 python fix_thesis.py 论文.docx -o 论文-已排版.docx      # 修正已有论文
 python build_thesis.py 内容.md -o 论文.docx             # 从内容生成（写法见 references/content-format.md）
-python word_tools.py refresh 论文.docx --pad-odd        # 生成目录页码、各部分从奇数页开始、跨页表格加续表
+python word_tools.py refresh 论文.docx                  # 生成目录页码、跨页表格加续表
 python check_format.py 论文.docx                        # 格式自检
 ```
 
 ## 能处理什么
 
-- **页面**：纸张、页边距、页眉页脚、分节页码（摘要用罗马数字，目录、正文各自从 1 起）、目录和正文从奇数页开始。
+- **页面**：纸张、页边距、页眉页脚、分节页码（摘要用罗马数字，目录、正文各自从 1 起，也就是规范说的“从奇数页起排”，前面不补空白页）。
 - **文字**：各级标题字体字号、正文、行距、段前段后、中英文字体。
 - **结构**：封面（按 2027 届封皮模板的版式；修正已有论文时把旧封面换成这个版式，内容照搬）、独创性及知识产权声明、中英文摘要和关键词、自动目录、正文三级标题编号、参考文献、附录、致谢。
 - **图表**：图题表题的位置和全文顺序编号（正文引用同步改）、三线表、脚注。列宽让表头或单元格多折了行时，按内容重新分配。跨页的长表格自动拆开，下一页加“续表N”并重复表头。
@@ -100,7 +100,7 @@ python check_format.py 论文.docx                        # 格式自检
 
 ## 环境差异
 
-- **用 Word 的效果最好**：目录页码、奇数页补页、续表都按 Word 的真实排版计算。没有 Word 时用 LibreOffice 估算，偶尔和 Word 差一两行，打印前翻一下目录和右手页。续表需要 Word；没有 Word 时，跨页表格会由 Word / WPS 自动在下一页重复表头，但不会加“续表N”字样。
+- **用 Word 的效果最好**：目录页码、续表都按 Word 的真实排版计算。没有 Word 时用 LibreOffice 估算，偶尔和 Word 差一两行，打印前对一下目录页码。续表需要 Word；没有 Word 时，跨页表格会由 Word / WPS 自动在下一页重复表头，但不会加“续表N”字样。
 - **MathType 公式**：MathType 对象原样保留，不转换；它本身也是公式，规范不要求改。
 - **修订痕迹**：默认全部接受。原稿里有还没看过的修改建议（比如老师的批改）时，加 `--keep-revisions` 保留修订，自己在 Word 里逐条处理。
 - **封面**：修正时默认换成新版式。封面上有模板没有的项（学院、专业班级、英文题目等）时不换，报告里会提醒；想保留原封面加 `--keep-cover`。

@@ -1070,6 +1070,11 @@ def check(path, pdf=None, orig=None):
     r = sec_fmt("en")
     if r and sec_fmt("zh") and sects[sec_of[zones.index("en")]] is not sects[sec_of[zones.index("zh")]] and r[1] == "1":
         c.bad("页码[en]", "英文摘要页码应与中文摘要连续")
+    # 规范“从奇数页起排”按页码算，目录、正文的页码从 1 编起（上面查了）就是，不用在前面补空白页
+    pads = [i for i in range(len(items) - 1) if items[i][0] == items[i + 1][0] == "p" and blank(items[i][1]) and starts_page(items[i][1])
+            and blank(items[i + 1][1]) and items[i + 1][1].find(W + "pPr/" + W + "sectPr") is not None]
+    if pads:
+        c.notes.append(f"有 {len(pads)} 个空白页（v1.0.2 及以前的版本会在目录、正文前补）：页码从 1 编起就是奇数页起排，不用补。运行 word_tools.py refresh 会去掉")
     for z, name in (("refs", "参考文献"), ("appendix", "附录")):
         r = sec_fmt(z)
         if r and "body" in zones and sects[sec_of[zones.index(z)]] is not sects[sec_of[zones.index("body")]] and r[1] is not None:
@@ -2133,9 +2138,6 @@ def check(path, pdf=None, orig=None):
             else:
                 c.counts[f"起始页_{z}"] = found + 1
                 prev_page = found
-                if z in ("toc", "body") and (found + 1) % 2 == 0:
-                    c.bad(f"奇数页[{z}]", f"{'目录' if z == 'toc' else '正文'}从第 {found + 1} 页（偶数页）开始，"
-                          "规范要求奇数页起排：运行 word_tools.py refresh --pad-odd")
         chaps = [norm(t) for (kind, el, t), z in zip(items, zones) if z == "body" and kind == "p" and norm(t) and d.ppr(el)["outline"] == 0]
         inner = []
         for h in chaps:

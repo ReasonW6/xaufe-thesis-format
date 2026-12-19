@@ -1445,7 +1445,7 @@ def main():
         fh.write(rep.to_markdown("论文格式修正报告"))
     print(rep.to_markdown("论文格式修正报告"))
     print(f"已输出：{a.output}\n报告：{report_path}")
-    print("下一步：python word_tools.py refresh <输出文件> --pad-odd --pdf <x.pdf> --preview <目录>  （更新目录页码并生成预览）")
+    print("下一步：python word_tools.py refresh <输出文件> --pdf <x.pdf> --preview <目录>  （更新目录页码并生成预览）")
     return 0
 
 

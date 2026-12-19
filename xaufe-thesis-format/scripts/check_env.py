@@ -7,7 +7,7 @@
   python <skill 目录>/scripts/check_env.py --check    # 只检查，不安装
 
 必需：python-docx、lxml。
-可选：PDF 库（PyMuPDF 或 pypdfium2，用于预览图、PDF 自检、奇数页补页）和 pillow（预览图）；
+可选：PDF 库（PyMuPDF 或 pypdfium2，用于预览图、PDF 自检）和 pillow（预览图）；
 缺的时候装 pypdfium2 + pillow（合起来十几 MB；新版 PyMuPDF 会连带装上几百 MB 的依赖）。
 必需、可选分两次装：可选的装不上不影响必需的。
 Microsoft Word / LibreOffice 只检查不安装：有 Word 效果最好；都没有时目录页码要用户打开 Word/WPS 后更新域。
@@ -87,7 +87,7 @@ def report(after_install):
         err = bad.get(pkg)
         print(("✓ " if not err else "✗ ") + pkg + ("" if not err or err == "没装" else f"（装了但导入出错：{err}）"))
     lib = pdf_lib()
-    print(f"✓ PDF 库：{lib}" if lib else "· 没有 PDF 库（pypdfium2 或 PyMuPDF）：没有预览图、PDF 自检和奇数页补页")
+    print(f"✓ PDF 库：{lib}" if lib else "· 没有 PDF 库（pypdfium2 或 PyMuPDF）：没有预览图、PDF 自检")
     print("✓ pillow" if "pillow" not in opt else "· 没有 pillow：没有预览图")
     if word_available():
         print("✓ Microsoft Word：用它更新目录页码、加续表、导出 PDF")
