@@ -3,9 +3,11 @@
 
   accept_revisions(doc)          接受全部修订（插入保留、删除去掉、格式修订定稿），正文、脚注、尾注都处理
   warn_comments(doc)             原稿里的批注：保留，提醒用户提交前删掉
+  comment_places / restore_comments  排版前记下批注的位置，排版后把丢了的挂回去
   endnotes_to_footnotes(doc)     尾注改成脚注（规范：注释采用脚注）
   unwrap_textboxes(doc, blocks)  正文里的浮动文本框：模板说明框删掉；有内容的文本框把内容放回正文
   standalone_textbox_runs(p)     段落里“单独的”文本框（不属于组合图形 / 绘图画布）
+  split_picture_captions(doc)    图片和图题写在同一段的拆成两段
   merge_continued_tables(doc)    “续表N”并回原表（版面会变，refresh 时按新版面重新加）
 
 都在 fix_thesis.py 里、套格式之前调用。
@@ -147,6 +149,60 @@ def warn_comments(doc, rep):
         rep.warn(f"原稿里有 {n} 条批注（如老师的修改意见），已原样保留。处理完、提交或打印前，"
                  "在 Word 里“审阅 → 删除 → 删除文档中的所有批注”")
     return n
+
+
+def comment_places(doc, blocks):
+    """记下每条批注在哪个顶层段落 / 表格里，排版后用 restore_comments 找回丢了的。"""
+    tops = list(doc.element.body)
+    kind = {b.el: "toc" if b.role in ("toc", "toc_heading", "toc_field") else b.zone for b in blocks}
+    out = []
+    for ref in doc.element.body.iter(W("commentReference")):
+        top = ref
+        while top.getparent() is not doc.element.body:
+            top = top.getparent()
+        out.append((ref.get(W("id")), copy.deepcopy(ref.getparent()), tops.index(top), kind.get(top, "")))
+    return tops, out
+
+
+def restore_comments(doc, places):
+    """批注的标记落在删掉的空行、重新生成的目录和封面里时会跟着没了：挂回原来的位置附近
+    （目录的挂在“目录”二字上，封面的挂在封面第一行，其余挂在前面最近的段落末尾）。"""
+    tops, saved = places
+    body = doc.element.body
+    here = {x.get(W("id")) for x in body.iter(W("commentReference"))}
+
+    def last_para(el):
+        ps = [el] if el.tag == W("p") else list(el.iter(W("p")))
+        ok = ps and any(a is body for a in el.iterancestors()) and "".join(t.text or "" for t in el.iter(W("t"))).strip()
+        return ps[-1] if ok else None
+
+    for cid, run, k, kind in saved:
+        if cid in here:
+            continue
+        ps = [p for p in body.iter(W("p")) if para_text(p).strip()]
+        target = None
+        if kind == "toc":
+            target = next((p for p in ps if norm(para_text(p)) == "目录"), None)
+        elif kind == "cover":
+            target = ps[0] if ps else None
+        for el in tops[:k][::-1] + tops[k + 1:] if target is None else ():
+            target = last_para(el)
+            if target is not None:
+                break
+        if target is None:
+            continue
+        for x in [x for x in body.iter(W("commentRangeEnd")) if x.get(W("id")) == cid]:
+            x.getparent().remove(x)
+        start = next((x for x in body.iter(W("commentRangeStart")) if x.get(W("id")) == cid), None)
+        if start is not None:
+            seq = list(body.iter(W("commentRangeStart"), W("p")))
+            if target in start.iterancestors() or seq.index(start) < seq.index(target):
+                end = OxmlElement("w:commentRangeEnd")        # 批注的起点还在：终点补在这一段末尾
+                end.set(W("id"), cid)
+                target.append(end)
+            else:
+                start.getparent().remove(start)
+        target.append(run)
 
 
 def has_revisions(doc):
@@ -368,6 +424,41 @@ def unwrap_textboxes(doc, blocks, rep):
         rep.count(f"正文里 {moved} 个浮动文本框的内容放回正文（紧跟原位置），按正文格式排版")
         rep.warn(f"有 {moved} 个浮动文本框的内容已经放回正文段落里，请看一眼位置是否合适（原来是浮在页面上的）")
     return out
+
+
+def split_picture_captions(doc, rep):
+    """图片和图题写在同一段里的（图片后面直接打“图6 ×××”，没有回车），拆成图片一段、图题一段。"""
+    n = 0
+    for p in list(doc.element.body.iterchildren(W("p"))):
+        t = xf.para_text(p).strip()
+        m = xf.CAPTION_RE.match(t)
+        if not m or m.group(2) != "图" or len(t) > 60 or t[-1] in "。；，" or not xf.has_picture(p) or xf.has_math(p):
+            continue
+        runs = [r for r in p if r.tag == W("r")]
+        pics = [i for i, r in enumerate(runs) if any(_local(c) in ("drawing", "pict", "object", "AlternateContent") for c in r)]
+        words = [i for i, r in enumerate(runs) if any((c.text or "").strip() for c in r.findall(W("t")))]
+        if not pics or pics[-1] >= words[0]:
+            continue
+        cap = OxmlElement("w:p")
+        if p.find(W("pPr")) is not None:
+            cap.append(copy.deepcopy(p.find(W("pPr"))))
+            for tag in ("numPr", "sectPr", "pageBreakBefore"):
+                for x in cap[0].findall(W(tag)):
+                    cap[0].remove(x)
+        for x in [runs[pics[-1]]] + list(runs[pics[-1]].itersiblings()):
+            if x is not runs[pics[-1]]:
+                cap.append(x)
+        for br in [b for r in runs[pics[-1]:words[0] + 1] for b in r.findall(W("br")) if b.get(W("type")) in (None, "textWrapping")]:
+            br.getparent().remove(br)            # 图片和图题之间的软回车
+        st = p.find(W("pPr") + "/" + W("sectPr"))
+        if st is not None:                       # 分节符留在后面那一段
+            if cap.find(W("pPr")) is None:
+                cap.insert(0, OxmlElement("w:pPr"))
+            cap.find(W("pPr")).append(st)
+        p.addnext(cap)
+        n += 1
+    if n:
+        rep.count("图片和图题写在同一段的拆成两段（图在上、图题在下）", n)
 
 
 def merge_continued_tables(doc, rep):

@@ -117,7 +117,7 @@ def b1(d):
 
 
 d, rep, chk = fix(draft(b1))
-ok("1-1、1—2 改成 1.1、1.2，没有留下旧编号", {"1.1 研究背景", "1.1.1 行业背景", "1.2 研究意义"} <= set(texts(d)), texts(d))
+ok("1-1、1—2 改成 1.1、1.2，没有留下旧编号", {"1.1研究背景", "1.1.1行业背景", "1.2研究意义"} <= set(texts(d)), texts(d))
 
 
 def b2(d):
@@ -128,7 +128,7 @@ def b2(d):
 
 
 d, rep, chk = fix(draft(b2, heads=False))
-ok("第一章 / 第一节 / 一、 认成三级", {"1 绪　论", "1.1 研究背景", "1.1.1 行业背景", "1.1.2 政策背景", "1.2 研究意义"} <= set(texts(d)), texts(d))
+ok("第一章 / 第一节 / 一、 认成三级", {"1绪论", "1.1研究背景", "1.1.1行业背景", "1.1.2政策背景", "1.2研究意义"} <= set(texts(d)), texts(d))
 
 print("二、图表公式编号、引用同步")
 
@@ -342,7 +342,7 @@ for p in dd.paragraphs:
         p.add_run("排放；Random Forest；预警")
 d, rep, chk = fix(dd)
 ok("封面汉字日期改成阿拉伯数字，不清空", has(d, "2027年5月8日"), texts(d)[:12])
-ok("英文关键词的特殊大小写不动", has(d, "iPhone, mRNA Vaccine, pH"), texts(d))
+ok("英文关键词只把第一个字母改成大写，iPhone、mRNA、pH 不动", has(d, "iPhone, mRNA vaccine, pH"), texts(d))
 k = next(p for t, p in paras(d) if t.startswith("关键词"))
 ok("关键词的下标保留", [r.find(W("t")).text for r in xf.iter_runs(k) if r.find(W("rPr") + "/" + W("vertAlign")) is not None] == ["2"]
    and "Random Forest；" in xf.para_text(k), xf.para_text(k))
@@ -353,7 +353,7 @@ for t in ("目录", "1 绪论 1", "1.1 研究背景 1", "参考文献 2", "致�
     h.insert_paragraph_before(t)
 h._p.addnext(dd.add_heading("1.1 研究背景", 2)._p)
 d, rep, chk = fix(dd)
-ok("页码前只有空格的手打目录认得出", texts(d).count("1 绪　论") == 1 and texts(d).count("1.1 研究背景") == 1 and not has(d, "致谢 3"), texts(d))
+ok("页码前只有空格的手打目录认得出", texts(d).count("1绪论") == 1 and texts(d).count("1.1研究背景") == 1 and not has(d, "致谢 3"), texts(d))
 
 print("七之三、理工科写法")
 
@@ -440,14 +440,14 @@ T = texts(d)
 ok("“附录A 标题”后面的 A.1 是小标题", st["A.1 预处理函数"] == st["A.2 评价函数"], (st["A.1 预处理函数"], st["A.2 评价函数"]))
 ok("理工科稿自检不误报", "内容缺失" not in chk and "引用错位" not in chk and "像是写成正体的变量" not in chk, chk[-900:])
 ok("空文字的段落（只有分页符）不让手打目录的识别出错", fix(draft(lambda d: (d.add_heading("1 绪论", 1), d.add_paragraph("内容。"))), "--outline")[1] is not None)
-wide = [["模型"] + ["RMSE/MW", "MAE/MW", "MAPE/%", "R²"] * 3 + ["p值"]] + [["Transformer"] + ["0.412", "0.268", "10.31", "0.793"] * 3 + ["4.1×10-6"]] * 3
+wide = [["模型"] + ["RMSE/MW", "MAE/MW", "MAPE/%", "R²"] * 3 + ["RMSE/MW", "MAE/MW", "p值"]] + [["Transformer"] + ["0.412", "0.268", "10.31", "0.793"] * 3 + ["0.412", "0.268", "4.1×10-6"]] * 3
 
 
 def b9(d):
     d.add_heading("1 绪论", 1)
     d.add_paragraph("见表1。")
     d.add_paragraph("表1 误差")
-    t = d.add_table(rows=len(wide), cols=14)
+    t = d.add_table(rows=len(wide), cols=16)
     for r, row in enumerate(wide):
         for c, x in enumerate(row):
             t.cell(r, c).text = x
@@ -457,7 +457,7 @@ def b9(d):
 d, rep, _ = fix(draft(b9))
 t = next(t for t in d.element.body.iter(W("tbl")) if "RMSE" in "".join(x.text or "" for x in t.iter(W("t"))))
 ws = [int(g.get(W("w"))) for g in t.find(W("tblGrid"))]
-ok("14 列的表：数字不折断，表头在斜杠后折行", "仍有数字" not in rep and all(xf.text_width(x, 7.5) + 30 <= w for x, w in zip(wide[1], ws)) and "RMSE/​MW" in "".join(
+ok("16 列的表：数字不折断，表头在斜杠后折行", "仍有数字" not in rep and all(xf.text_width(x, 7.5) + 30 <= w for x, w in zip(wide[1], ws)) and "RMSE/​MW" in "".join(
     x.text or "" for x in t.iter(W("t"))), ws)
 
 print("七之四、Word 自带的编号、题注")
@@ -750,7 +750,7 @@ def b15(d):                    # 伪代码的行号恰好接着下一章的章�
 
 d, rep, chk = fix(draft(b15, heads=False))
 H = [t for t, p in paras(d) if has_outline(d, p)]
-ok("伪代码后面的“4 实验与分析”是章标题", "4 实验与分析" in H, H)
+ok("伪代码后面的“4 实验与分析”是章标题", "4实验与分析" in H, H)
 
 
 def b16(d):                    # 反过来：第 3 章里的算法最后一步是“4 按……排序”，不是下一章
@@ -799,6 +799,119 @@ g, cell, rep, chk = skipped([1, 2, 4, 5], [1, 2, 3, 4, 5])
 ok("引用了列表里没有的 [3]：不重新编号，只提示", {k: v and v[0] for k, v in g.items()} == {1: 1, 2: 2, 3: None, 4: 4, 5: 5} and "正文引用了 [3]" in rep, g)
 g, cell, rep, chk = skipped([1, 2, 3, 1, 2], [1, 2, 3, 4, 5])
 ok("文献分组各自编号、正文按总次序引用", [v[1] for v in g.values()] == [0, 1, 2, 3, 4] and "按整个列表从上到下数" in rep and "引用错位" not in chk, (g, chk[-400:]))
+
+print("七之七、按参考论文核对过的版式")
+
+
+def b17(d):
+    d.add_heading("1 绪　论", 1)
+    d.add_paragraph("正文一[1]。")
+    d.add_heading("1.1 项目概况", 2)
+    d.add_paragraph("正文二[2]。")
+    d.add_heading("1.2Spark 简介", 2)
+    d.add_paragraph("正文三[3]。")
+    d.add_heading("2 理论基础", 1)
+    d.add_heading("3.1项目需求", 2)              # 章号写错的，编号后又没有空格
+    d.add_paragraph("正文四[4]。")
+    d.add_heading("3 个案研究", 1)
+    d.add_heading("3.1 “双十一”案例", 2)
+    d.add_paragraph("正文五，见表1。")
+    d.add_paragraph("表1 样本")
+    t = d.add_table(rows=3, cols=2)
+    for r, row in enumerate((("名称", "数量"), ("甲", "12"), ("乙", "30"))):
+        for c, x in enumerate(row):
+            t.cell(r, c).paragraphs[0].add_run(x).bold = r == 0
+    d.add_heading("4 实现", 1)
+    d.styles.add_style("HTML Preformatted", 1)
+    d.add_paragraph("针对新增排片这一用例，管理员在操作时，系统要核查时间是否和同影厅的其他场次冲突，测试步骤见图1。", style="HTML Preformatted")
+    d.add_picture(png(200, 100))
+    d.add_paragraph("图1 流程")
+    d.add_paragraph("部署见图2。")
+    p = d.add_paragraph()
+    p.add_run().add_picture(png(200, 100))
+    p.add_run("图2 部署")
+    d.add_heading("5 总结", 1)
+    d.styles.add_style("MTEquationSection", 2).font.hidden = True
+    p = d.add_paragraph("全文总结。")
+    p.add_run("公式章 2 节 1", style="MTEquationSection")
+
+
+dd = draft(b17, heads=False)
+for p in dd.paragraphs:
+    if p.text.startswith("关键词"):
+        p.add_run("；LSTM 模型")
+    elif p.text.startswith("本文研究客户流失预警。"):
+        p.add_run("AUC 为 0.87。")
+d, rep, chk = fix(dd)
+T = texts(d)
+ok("编号后面不打空格，字母开头的打一个；两个字的章标题字间不空格", {"1绪论", "1.1项目概况", "1.2 Spark 简介", "2理论基础", "2.1项目需求", "3个案研究", "3.1“双十一”案例"} <= set(T), T)
+d.save(os.path.join(TMP, "h.docx"))
+ok("编号紧挨着“项、个”的标题，再修一遍不会多编一次号", texts(fix(os.path.join(TMP, "h.docx"))[0]) == T)
+ok("自检没有字体、行距、缩进的问题", not re.search(r"应为|缩进", chk[chk.find("问题"):]), chk[-900:])
+
+
+def look(d, start):
+    """段落样式里的（西文字体, 字号, 对齐, 首行缩进, 行距）。"""
+    p = next(p for p in d.paragraphs if p.text.startswith(start))
+    f, r = p.paragraph_format, p.style.element.find(W("rPr") + "/" + W("rFonts"))
+    s = p.style.paragraph_format
+    return (r.get(W("ascii")) if r is not None else None, s.first_line_indent.pt if s.first_line_indent else 0, f.left_indent.pt if f.left_indent else 0)
+
+
+ok("中文摘要、关键词、论文题目里的字母数字用规范写的字体", [look(d, x)[0] for x in ("本文研究", "关键词", "客户流失预警研究")] == ["宋体", "宋体", "黑体"],
+   [look(d, x) for x in ("本文研究", "关键词", "客户流失预警研究")])
+ok("英文摘要各段顶格", next(p for i, p in enumerate(d.paragraphs) if d.paragraphs[i - 1].text == "" and d.paragraphs[i - 2].text == "Abstract")
+   .style.paragraph_format.first_line_indent.pt == 0)
+ok("目录的编号、页码用宋体", all(d.styles[f"toc {k}"].element.find(W("rPr") + "/" + W("rFonts")).get(W("ascii")) == "宋体" for k in (1, 2, 3)))
+ok("签名、专业、学号左端对齐", [look(d, x)[2] for x in ("毕业论文签名", "专业：", "学号：")] == [288] * 3, [look(d, x) for x in ("毕业论文签名", "专业：", "学号：")])
+H = [p for p in d.paragraphs if p.style.name.lower() == "heading 1"]
+ok("上一章以图、表结尾，下一章标题上方也不多空行", len(H) == 5 and all(p.paragraph_format.page_break_before for p in H[1:]),
+   [(p.text, p.paragraph_format.page_break_before) for p in H])
+ok("带“HTML 预设格式”样式的中文段落是正文", next(p for p in d.paragraphs if p.text.startswith("针对新增")).style.name == "论文正文")
+ok("图片和图题写在同一段的拆成两段", [p.style.name for p in d.paragraphs if p.text.startswith("图2 部署")] == ["Caption"]
+   and "图题上方不是图片" not in chk, [p.style.name for p in d.paragraphs if p.text.startswith("图2")])
+ok("靠字符样式隐藏的标记还是隐藏的", [r.font.hidden for p in d.paragraphs for r in p.runs if "公式章" in r.text] == [True])
+ok("表头不加粗", not any(r.bold for c in d.tables[-1].rows[0].cells for p in c.paragraphs for r in p.runs))
+ok("页码是 Calibri 五号", d.styles["footer"].font.name == "Calibri" and d.styles["footer"].font.size.pt == 10.5)
+
+H[2]._p.addprevious(d.add_paragraph()._p)            # 第 3 章标题上方多一个空行，另外几章没有
+H[2]._p.getprevious().get_or_add_pPr().append(H[2]._p.pPr.find(W("pageBreakBefore")))
+d.save(os.path.join(TMP, "h.docx"))
+ok("自检报出各章标题离页顶的距离不一样", "各章标题离页顶的距离不一样" in run("check_format.py", os.path.join(TMP, "h.docx")))
+
+
+
+def b18(d):
+    d.add_heading("1 绪论", 1)
+    d.add_paragraph("正文一[1][2][3][4]，见表1。")
+    d.add_paragraph("表1 样本")
+    tbl(d)
+    d.add_paragraph("")
+    d.add_comment(d.add_paragraph("").add_run(""), text="表1 的作用是什么？", author="老师")      # 批注落在空行上
+    d.add_heading("2 结论", 1)
+    d.add_paragraph("全文总结。")
+
+
+dd = draft(b18, heads=False)
+i = next(i for i, p in enumerate(dd.paragraphs) if p.text.startswith("1 绪论"))
+for k, t in enumerate(("目录", "1 绪论\t1", "2 结论\t2")):
+    q = dd.paragraphs[i + k].insert_paragraph_before(t)
+    if k == 1:
+        dd.add_comment(q.runs, text="目录太短", author="老师")
+dd.add_comment(dd.paragraphs[0].runs, text="题目再斟酌", author="老师")
+d, rep, _ = fix(dd)
+
+
+def comment_at(d, cid):
+    r = next((x for x in d.element.body.iter(W("commentReference")) if x.get(W("id")) == str(cid)), None)
+    top = r
+    while top is not None and top.getparent() is not d.element.body:
+        top = top.getparent()
+    return "没了" if top is None else "表" if top.tag == W("tbl") else xf.para_text(top)
+
+
+at = {c.text: comment_at(d, c.comment_id) for c in d.comments}
+ok("批注落在删掉的空行、旧目录、旧封面上时不丢", at.get("目录太短") == "目　　录" and at.get("表1 的作用是什么？") == "表" and at.get("题目再斟酌", "没了") != "没了", at)
 
 print("八、自检：写法不同但合规的不报，规范点名的错误要报")
 fix(draft(b3))
@@ -887,7 +1000,7 @@ $$ P(A\mid B) = \frac12 \xrightarrow{p} \lvert x\rvert^\top $$
 open(os.path.join(TMP, "t.md"), "w", encoding="utf-8").write(md)
 out = run("build_thesis.py", os.path.join(TMP, "t.md"), "-o", os.path.join(TMP, "t.docx"))
 d = Document(os.path.join(TMP, "t.docx"))
-h = next(p for t, p in paras(d) if t.startswith("1.1 "))
+h = next(p for t, p in paras(d) if t.startswith("1.1"))
 ok("标题里的公式、加粗", h.find(".//" + M("oMath")) is not None and "*" not in xf.para_text(h) and "$" not in xf.para_text(h), xf.para_text(h))
 ok("***、反引号", has(d, "正文粗斜与code"), texts(d))
 t0 = [t for t in d.element.body.iter(W("tbl")) if "变量" in "".join(x.text or "" for x in t.iter(W("t")))][-1]
@@ -945,9 +1058,9 @@ open(os.path.join(TMP, "s.md"), "w", encoding="utf-8").write(md)
 out = run("build_thesis.py", os.path.join(TMP, "s.md"), "-o", os.path.join(TMP, "s.docx"))
 d = Document(os.path.join(TMP, "s.docx"))
 T = texts(d)
-order = [T.index(x) for x in ("摘　要", "Abstract", "1 绪　论", "参考文献", "附录1", "致　谢")]
+order = [T.index(x) for x in ("摘　要", "Abstract", "1绪论", "参考文献", "附录1", "致　谢")]
 ok("各部分写乱了按装订顺序排好", order == sorted(order) and "按装订顺序" in out, T)
-ok("漏空格的标题、引用块、注释、链接", {"1.1 小节一", "引用的话。"} <= set(T) and not has(d, "作者注") and has(d, "见数据网站。"), T)
+ok("漏空格的标题、引用块、注释、链接", {"1.1小节一", "引用的话。"} <= set(T) and not has(d, "作者注") and has(d, "见数据网站。"), T)
 ok("负号：温度、百分数算，年份和百分比范围不算", has(d, "温度−5度，较上年−3%，2015年-2020年，3%-5%"), T)
 w = [round(x.width / 360000, 1) for x in d.inline_shapes][1:]
 ok("图片宽度认 %、mm；并排图 7.5cm 不缩", w == [7.9, 10.0, 15.8, 7.5, 7.5, 5.0], w)
@@ -997,7 +1110,7 @@ def first_diff(x, y):
 
 for name, body, kw in (("编号和表注", b3, {}), ("文献", b5, {}), ("宽表和图", b6, {}), ("段落", b7, {}), ("附录", b1, {"appendix": app}), ("理工科", b8, {}), ("Word 编号", b10, {}),
                        ("回归表和变量", b11, {"heads": False}), ("代码和并排图", b12, {"heads": False}), ("法学稿", b13, {"heads": False}), ("问卷财务稿", b14, {"heads": False}),
-                       ("伪代码后的标题", b15, {"heads": False})):
+                       ("伪代码后的标题", b15, {"heads": False}), ("标题间隔", b17, {"heads": False})):
     d1, _, _ = fix(draft(body, **kw))
     one = os.path.join(TMP, "one.docx")
     d1.save(one)

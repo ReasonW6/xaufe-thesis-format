@@ -254,7 +254,7 @@ def same_title(a, b):
 
 SONG, HEI, TNR = "宋体", "黑体", "Times New Roman"
 # 英文版 Word、别的软件写的字体名：同一个字体
-FONT_ALIAS = {"simsun": "宋体", "simhei": "黑体", "kaiti": "楷体", "fangsong": "仿宋", "dengxian": "等线", "times new roman": "Times New Roman"}
+FONT_ALIAS = {"simsun": "宋体", "nsimsun": "宋体", "simhei": "黑体", "kaiti": "楷体", "fangsong": "仿宋", "dengxian": "等线", "times new roman": "Times New Roman"}
 # 中文句子里夹的半角标点：“，”“。”写成 , .
 HALF_PUNCT = re.compile(r"[\u4e00-\u9fff”）][,;?!](?=[\u4e00-\u9fff“])|[\u4e00-\u9fff]\.(?=[\u4e00-\u9fff]|$)|"
                         r"[\u4e00-\u9fff]{2}:(?=[\u4e00-\u9fff])|[\u4e00-\u9fff]:(?=[\u4e00-\u9fff]{2})")           # “男:女”是比例，不算
@@ -280,10 +280,11 @@ class Checker:
             f = self.d.rpr(p, r)
             if f["vert"] in ("superscript", "subscript"):   # 上下标（引用序号、脚注号）
                 continue
+            want_latin = (latin, TNR) if f.get("i") else (latin,)        # 变量的斜体：宋体、黑体没有斜体字形，用 Times New Roman
             if "east" not in seen and CJK.search(t) and east and f["east"] != east:
                 self.bad(where, f"中文字体 {f['east']}，应为 {east}（“{t[:10]}”）")
                 seen.add("east")
-            if "latin" not in seen and LAT.search(t) and latin and f["latin"] != latin and not re.search(
+            if "latin" not in seen and LAT.search(t) and latin and f["latin"] not in want_latin and not re.search(
                     r"symbol|cambria math", str(f["latin"]), re.I):
                 self.bad(where, f"西文字体 {f['latin']}，应为 {latin}（“{t[:10]}”）")
                 seen.add("latin")
@@ -1115,6 +1116,7 @@ def check(path, pdf=None, orig=None):
     eq_nums = []    # 公式编号：(分区, 编号所在的文字)
     cell_off, note_no = [], []       # 表内文字不是五号宋体的表格；没有写“说明：”的表注
     n_toc = 0
+    chap_top = []                    # 另起一页的各章：(标题, 标题上方在同一页里的空行数)
     kw_count = {}
 
     def prev_solid(i):
@@ -1323,7 +1325,7 @@ def check(path, pdf=None, orig=None):
                     c.notes.append("“摘 要”两字之间是半角空格（学校模板也是这样）：规范写的是“字间空一格”，按一个汉字宽的全角空格更准")
                 elif t.strip() != "摘　要":
                     c.bad(where, f"应写作“摘　要”（字间一个全角空格），实际 {t!r}")
-                c.check_font(el, where, HEI, None, 16, bold=False)
+                c.check_font(el, where, HEI, HEI, 16, bold=False)
                 c.check_para(el, where, jc="center", line=240, rule="auto")
             elif re.match(r"^关键[词字][:：]", n):
                 c.counts["中文关键词"] += 1
@@ -1340,7 +1342,7 @@ def check(path, pdf=None, orig=None):
                 if len(runs) > 1 and any(d.rpr(el, r)["b"] and CJK.search("".join(x.text or "" for x in r.findall(W + "t"))) for r in runs[1:]
                                          if not re.match(r"^\s*(关|键|词|字|[:：])", "".join(x.text or "" for x in r.findall(W + "t")))):
                     c.bad(where, "关键词的内容加粗了（规范：“关键词”三字加粗，内容用小四号宋体）")
-                c.check_font(el, where, SONG, None, 12, allow_bold_runs=True)
+                c.check_font(el, where, SONG, SONG, 12, allow_bold_runs=True)      # 规范：内容用小四号宋体
                 c.check_para(el, where, line=400, rule=["exact", "atLeast"])
                 got = len([x for x in re.split(r"[；;，,、]", body) if norm(x)])
                 kw_count["zh"] = got
@@ -1349,22 +1351,22 @@ def check(path, pdf=None, orig=None):
             elif c.counts["中文题目"] == 0 and i + 1 < len(items) and any(
                     norm(x[2]) == "摘要" for x in items[i + 1:i + 4]):
                 c.counts["中文题目"] += 1
-                c.check_font(el, where, HEI, None, 16, bold=True)
+                c.check_font(el, where, HEI, HEI, 16, bold=True)       # 规范：论文标题用三号黑体加粗
                 c.check_para(el, where, jc="center", line=400, rule=["exact", "atLeast"])
                 if blanks_before(i) < 1:
                     c.bad(where, "论文题目上方没有空行（规范：论文标题上下各空一行）")
             elif n.startswith("——"):
-                c.check_font(el, where, HEI, None, 14, bold=False)
+                c.check_font(el, where, HEI, HEI, 14, bold=False)
                 c.check_para(el, where, jc="center")
             else:
-                c.check_font(el, where, SONG, TNR, 12, allow_bold_runs=True)
+                c.check_font(el, where, SONG, SONG, 12, allow_bold_runs=True)      # 规范：摘要内容用小四号宋体
                 c.check_para(el, where, line=400, rule=["exact", "atLeast"], first=2)
         elif z == "en":
             if re.fullmatch(r"abstract[:：]?", n, re.I):
                 if t.strip() != "Abstract":
                     c.bad(where, f"应写作“Abstract”，实际 {t.strip()!r}")
                 c.check_font(el, where, None, TNR, 16, bold=False)
-                c.check_para(el, where, jc="center")
+                c.check_para(el, where, jc="center", line=400, rule=["exact", "atLeast"])
             elif re.match(r"^key-?words?[:：]", n, re.I):
                 c.counts["英文关键词"] += 1
                 if blanks_before(i) != 1:
@@ -1389,7 +1391,7 @@ def check(path, pdf=None, orig=None):
                         c.bad(where, "英文题目上方没有空行（规范：英文题目上下各空一行）")
             else:
                 c.check_font(el, where, None, TNR, 12, allow_bold_runs=True)
-                c.check_para(el, where, line=400, rule=["exact", "atLeast"], first=2)
+                c.check_para(el, where, line=400, rule=["exact", "atLeast"])      # 首行缩不缩进，规范没有规定
                 if re.search(r"[，。；：、（）“”]", t) and not CJK.search(t):
                     c.notes.append(f"英文摘要里有中文标点，如“{re.search(r'.{0,8}[，。；：、（）“”]', t).group(0)}”（规范：英文内容摘要的标点符号用英文形式）")
         elif z == "toc":
@@ -1405,7 +1407,7 @@ def check(path, pdf=None, orig=None):
             elif is_toc_entry(el) or re.search(r"\d$", n):
                 n_toc += 1
                 if n_toc == 1 or not any(x.startswith("[toc]") for x in c.issues):
-                    c.check_font(el, where, SONG, None, 12)        # 规范：目录小四号宋体
+                    c.check_font(el, where, SONG, SONG, 12)        # 规范：目录小四号宋体
                     c.check_para(el, where, line=400, rule="exact")
         elif z == "body":
             out_lv = d.ppr(el)["outline"]
@@ -1427,6 +1429,11 @@ def check(path, pdf=None, orig=None):
                 if lv == 1:
                     c.check_font(el, where, HEI, HEI, 15, bold=False)   # 规范：一级标题“黑体”，编号数字也是黑体
                     c.check_para(el, where, jc=["left", "both"], line=600, rule="auto", first=0)
+                    j = i - 1
+                    while j >= 0 and items[j][0] == "p" and blank(items[j][1]) and not ends_page(items[j][1]) and not starts_page(items[j + 1][1]):
+                        j -= 1
+                    if j < 0 or starts_page(items[j + 1][1]) or items[j][0] == "p" and ends_page(items[j][1]):
+                        chap_top.append((n, i - 1 - j))
                 elif lv == 2:
                     c.check_font(el, where, HEI, HEI, 14, bold=False)
                     c.check_para(el, where, jc=["left", "both"], line=480, rule="auto", first=0)
@@ -1542,7 +1549,7 @@ def check(path, pdf=None, orig=None):
                 c.counts["附录"] += 1
                 if not re.fullmatch(r"附录\d*", n):
                     c.bad(where, f"附录编号写成了“{n}”（规范：依次编号为附录1，附录2……）")
-                c.check_font(el, where, HEI, None, 16)
+                c.check_font(el, where, HEI, HEI, 16)
                 c.check_para(el, where, jc=["left", "both"], line=400, rule=["exact", "atLeast"])
                 k = i + 1
                 while k < len(items) and items[k][0] == "p" and blank(items[k][1]):
@@ -1554,7 +1561,7 @@ def check(path, pdf=None, orig=None):
             elif j >= 0 and items[j][0] == "p" and re.match(r"^附录[0-9A-Za-z一二三四五六七八九十]{0,3}$", norm(items[j][2])) \
                     and len(n) <= 40 and not n.endswith(("。", "：", ":")):
                 c.counts["附录标题"] += 1      # 规范：附录标题用三号黑体，上下各空一行
-                c.check_font(el, where, HEI, None, 16)
+                c.check_font(el, where, HEI, HEI, 16)
                 k = i + 1
                 while k < len(items) and items[k][0] == "p" and blank(items[k][1]):
                     k += 1
@@ -1867,6 +1874,10 @@ def check(path, pdf=None, orig=None):
                 x = solid(e, 1)
                 if x is not None and not gap(e, x):
                     tight.append(f"{norm(items[j][2])[:12]}的表注下方")
+    if len({k for _, k in chap_top}) > 1:
+        usual = Counter(k for _, k in chap_top).most_common(1)[0][0]
+        odd = [f"“{t[:12]}”{k} 行" for t, k in chap_top if k != usual]
+        c.bad("标题间距", f"各章标题离页顶的距离不一样：多数章标题上方空 {usual} 行，{'、'.join(odd[:6])}（页首的空行删掉，章标题才会在同一高度）")
     if tight:
         c.bad("图表空行", f"有 {len(tight)} 处没有空一行：{'、'.join(tight[:8])}{'…' if len(tight) > 8 else ''}"
                       "（规范：图与上文、图名与下文、表格与上下文之间各空一行）")

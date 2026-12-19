@@ -27,7 +27,7 @@ def W(tag):
 SONG, HEI, TNR = "宋体", "黑体", "Times New Roman"
 
 # 页面：A4 纵向；上下 2.54cm，左 3cm，右 2.2cm（单位 twips，1cm = 567）
-# 页脚距边界 1.75cm（WPS 默认值）：页码基线离纸底约 1.9cm
+# 页脚距边界 1.75cm；页码下面再留一点（见 STYLE_DEFS 的 footer），页码基线离纸底约 2.3cm，和参考论文一致
 PAGE = dict(w=11906, h=16838, top=1440, bottom=1440, left=1701, right=1247, header=851, footer=992)
 TEXT_WIDTH = PAGE["w"] - PAGE["left"] - PAGE["right"]
 
@@ -904,7 +904,7 @@ def _rpr_xml(east=None, latin=None, size=None, bold=None):
 
 def _ppr_xml(jc=None, line=None, rule=None, before=None, after=None, before_lines=None, after_lines=None,
              first_chars=None, left_chars=None, keep_next=False, outline=None, tabs=None, snap=None,
-             left=None, hanging=None, overflow=None):
+             left=None, hanging=None, overflow=None, auto_gap=None):
     pPr = OxmlElement("w:pPr")
     if keep_next:
         pPr.append(OxmlElement("w:keepNext"))
@@ -923,6 +923,11 @@ def _ppr_xml(jc=None, line=None, rule=None, before=None, after=None, before_line
         el = OxmlElement("w:overflowPunct")
         el.set(W("val"), "1" if overflow else "0")
         pPr.append(el)
+    if auto_gap is not None:                 # 汉字和西文、数字之间自动空 1/4 字
+        for tag in ("autoSpaceDE", "autoSpaceDN"):
+            el = OxmlElement("w:" + tag)
+            el.set(W("val"), "1" if auto_gap else "0")
+            pPr.append(el)
     if snap is not None:
         el = OxmlElement("w:snapToGrid")
         el.set(W("val"), "1" if snap else "0")
@@ -958,18 +963,24 @@ def _ppr_xml(jc=None, line=None, rule=None, before=None, after=None, before_line
     return pPr
 
 
+FOOTER_LIFT = 256                        # 页码下面留的高度（缇）：参考论文的页脚里页码下面还有一个空行
 # 固定值 20 磅：规范“页面设置”写明全文“行距为固定值20磅”，没有另行规定行距的地方（含表格、脚注）都按它
 EXACT20 = dict(line=400, rule="exact")
 SINGLE = dict(line=240, rule="auto")     # 单倍行距
 REF_HANG = 420                           # 参考文献悬挂缩进：两个五号字，“[n]”后接制表符
 TOC_STEP = 420                           # 目录每级缩进：两个五号字（Word / WPS 目录的默认缩进）
-DENGXIAN = "等线"
+CALIBRI = "Calibri"                      # 页码字体：规范只说用阿拉伯数字标注，字体字号照参考论文（Calibri 五号）
 
 # key: (样式名, 新建时的 styleId, 段落属性, 字符属性)。全部基于 Normal。
 STYLE_DEFS = {
     # 文档网格（每行 15.6 磅，见 _sect_xml）只让标题对齐：Normal 不对齐网格，其余样式继承它
     "normal":   ("Normal", "Normal", dict(jc="both", snap=False, **EXACT20), dict(east=SONG, latin=TNR, size=12)),
     "body":     ("论文正文", "XufeBody", dict(jc="both", first_chars=200, **EXACT20), {}),
+    # 规范：中文摘要、关键词的“内容用小四号宋体”，字母、数字也用宋体（参考论文、学校模板都是这样）
+    "abs":      ("摘要内容", "XufeAbstract", dict(jc="both", first_chars=200, **EXACT20), dict(latin=SONG)),
+    "kw":       ("关键词内容", "XufeKeywords", dict(jc="left", **EXACT20), dict(latin=SONG)),
+    # 英文摘要：规范没有要求首行缩进，照参考论文各段顶格
+    "abs_en":   ("英文摘要内容", "XufeAbstractEn", dict(jc="both", **EXACT20), {}),
     # 标题的 2.5 / 2 / 1.5 倍行距对齐文档网格：行高 = 倍数 × 15.6 磅、文字在行内居中，标题上下空白大致相等
     # （不对齐网格时 Word 把多出的行距全放在文字下方，标题贴着上一段）。一、二级标题规范写“黑体”，编号数字也用黑体
     "h1":       ("heading 1", "Heading1", dict(jc="left", line=600, keep_next=True, outline=0, snap=True),
@@ -978,18 +989,25 @@ STYLE_DEFS = {
                  dict(east=HEI, latin=HEI, size=14, bold=False)),
     "h3":       ("heading 3", "Heading3", dict(jc="left", line=360, keep_next=True, outline=2, snap=True),
                  dict(east=SONG, latin=TNR, size=12, bold=True)),
+    # 规范写“黑体”的题目、标题，里面的字母、数字也用黑体
     "title":    ("论文题目", "XufeTitle", dict(jc="center", **EXACT20),
+                 dict(east=HEI, latin=HEI, size=16, bold=True)),
+    "title_en": ("英文题目", "XufeTitleEn", dict(jc="center", **EXACT20),
                  dict(east=HEI, latin=TNR, size=16, bold=True)),
-    "subtitle": ("论文副标题", "XufeSubtitle", dict(jc="center", **EXACT20), dict(east=HEI, latin=TNR, size=14)),
-    "front":    ("摘要标题", "XufeFrontHeading", dict(jc="center", **SINGLE), dict(east=HEI, latin=TNR, size=16)),
+    "subtitle": ("论文副标题", "XufeSubtitle", dict(jc="center", **EXACT20), dict(east=HEI, latin=HEI, size=14)),
+    # “摘要”规范写明单倍行距，对齐文档网格后占两格（31.2 磅）、文字居中；“Abstract”没有另外规定，按全文的固定值 20 磅
+    "front":    ("摘要标题", "XufeFrontHeading", dict(jc="center", snap=True, **SINGLE), dict(east=HEI, latin=HEI, size=16)),
+    "front_en": ("英文摘要标题", "XufeFrontHeadingEn", dict(jc="center", **EXACT20), dict(east=HEI, latin=TNR, size=16)),
     "plain":    ("无缩进正文", "XufePlain", dict(jc="left", **EXACT20), {}),
     "toc_head": ("目录标题", "XufeTocHeading",
                  dict(jc="center", before=400, after=400, before_lines=100, after_lines=100, **EXACT20),
-                 dict(east=HEI, latin=TNR, size=16)),
-    "toc1":     ("toc 1", "TOC1", dict(jc="both", tabs=[("right", TEXT_WIDTH, "dot")], **EXACT20), {}),
-    "toc2":     ("toc 2", "TOC2", dict(jc="both", left=TOC_STEP, tabs=[("right", TEXT_WIDTH, "dot")], **EXACT20), {}),
+                 dict(east=HEI, latin=HEI, size=16)),
+    # 规范：目录“小四号宋体”，编号、西文、页码也用宋体（参考论文同）
+    "toc1":     ("toc 1", "TOC1", dict(jc="both", tabs=[("right", TEXT_WIDTH, "dot")], **EXACT20), dict(latin=SONG)),
+    "toc2":     ("toc 2", "TOC2", dict(jc="both", left=TOC_STEP, tabs=[("right", TEXT_WIDTH, "dot")], **EXACT20),
+                 dict(latin=SONG)),
     "toc3":     ("toc 3", "TOC3", dict(jc="both", left=2 * TOC_STEP, tabs=[("right", TEXT_WIDTH, "dot")], **EXACT20),
-                 {}),
+                 dict(latin=SONG)),
     "figure":   ("图片", "XufeFigure", dict(jc="center", keep_next=True, **SINGLE), {}),
     "caption":  ("caption", "Caption", dict(jc="center", **EXACT20), dict(east=HEI, latin=TNR, size=10.5)),
     "tbl_text": ("表格文字", "XufeTableText", dict(jc="center", **EXACT20), dict(size=10.5)),
@@ -1001,22 +1019,27 @@ STYLE_DEFS = {
     # 代码也是正文、附录的内容：规范“正文小四号宋体”“附录……打印内容，用小四号宋体”。宋体的西文等宽，代码照样对得齐
     "code":     ("程序代码", "XufeCode", dict(jc="left", **EXACT20), dict(east=SONG, latin=SONG, size=12)),
     "back":     ("后置标题", "XufeBackHeading", dict(jc="center", outline=0, **EXACT20),
-                 dict(east=HEI, latin=TNR, size=16)),
+                 dict(east=HEI, latin=HEI, size=16)),
     "appendix": ("附录标题", "XufeAppendixHeading", dict(jc="left", outline=0, **EXACT20),
-                 dict(east=HEI, latin=TNR, size=16)),
-    "app_title": ("附录题目", "XufeAppendixTitle", dict(jc="center", **EXACT20), dict(east=HEI, latin=TNR, size=16)),
+                 dict(east=HEI, latin=HEI, size=16)),
+    "app_title": ("附录题目", "XufeAppendixTitle", dict(jc="center", **EXACT20), dict(east=HEI, latin=HEI, size=16)),
     # 附录内的小标题：规范未规定，按正文字号加粗、不进目录
     "app_sub":  ("附录小标题", "XufeAppendixSub", dict(jc="left", line=360, keep_next=True, snap=True),
                  dict(east=SONG, latin=TNR, size=12, bold=True)),
     "ref":      ("参考文献条目", "XufeReference",
                  # 不让标点溢出右边界：一行正好靠行末标点溢出才排得下时，Word 会把“[4]”后面的制表位压没，序号和作者贴在一起
-                 dict(jc="both", left=REF_HANG, hanging=REF_HANG, tabs=[("left", REF_HANG, None)], overflow=False, **EXACT20),
+                 # 规范的著录格式里标点、字母都紧接着排，不要 Word 自动加的中西文间距（参考论文同）
+                 dict(jc="both", left=REF_HANG, hanging=REF_HANG, tabs=[("left", REF_HANG, None)], overflow=False,
+                      auto_gap=False, **EXACT20),
                  dict(size=10.5)),
-    "decl":     ("声明标题", "XufeDeclTitle", dict(jc="center", line=360), dict(east=SONG, latin=TNR, size=22, bold=True)),
+    # 二号字放不进 20 磅，单倍行距对齐文档网格占两格：两行标题相距 31.2 磅（参考论文同）
+    "decl":     ("声明标题", "XufeDeclTitle", dict(jc="center", snap=True, **SINGLE),
+                 dict(east=SONG, latin=TNR, size=22, bold=True)),
     # 声明正文：小四宋体；行距按规范“页面设置”的全文要求用固定值 20 磅（2027 届封皮模板是 1.4 倍，以规范为准）
     "decl_body": ("声明正文", "XufeDeclBody", dict(jc="both", first_chars=200, **EXACT20), {}),
     "footnote": ("footnote text", "FootnoteText", dict(jc="left", first_chars=200, snap=False, **EXACT20), dict(size=9)),
-    "footer":   ("footer", "Footer", dict(jc="center", snap=False, **SINGLE), dict(east=DENGXIAN, latin=DENGXIAN, size=9)),
+    "footer":   ("footer", "Footer", dict(jc="center", snap=False, after=FOOTER_LIFT, **SINGLE),
+                 dict(east=SONG, latin=CALIBRI, size=10.5)),
     "header":   ("header", "Header", dict(jc="center", snap=False, **SINGLE), dict(size=9)),
 }
 
@@ -1116,6 +1139,29 @@ def _keep_rstyles(doc):
                 if "hyperlink" in nm.get(W("val"), "").lower():      # 打印稿里的网址、链接和正文一样是黑字，不留蓝色下划线
                     _drop(rPr, "color", "u")
     return keep
+
+
+def pin_hidden(doc):
+    """靠字符样式隐藏的文字（MathType 的分节标记“公式章 2 节 1”就是这样藏起来的）直接标上隐藏：
+    字符样式稍后会清掉，不标的话这些字会露出来，打印在标题和公式旁边。"""
+    styles = {st.get(W("styleId")): st for st in doc.styles.element.findall(W("style"))}
+
+    def hidden(sid):
+        seen = set()
+        while sid in styles and sid not in seen:
+            seen.add(sid)
+            v = styles[sid].find(W("rPr") + "/" + W("vanish"))
+            if v is not None:
+                return v.get(W("val")) not in ("0", "false")
+            based = styles[sid].find(W("basedOn"))
+            sid = based.get(W("val")) if based is not None else None
+        return False
+
+    ids = {sid for sid, st in styles.items() if st.get(W("type")) == "character" and hidden(sid)}
+    for rs in list(doc.element.body.iter(W("rStyle"))) if ids else []:
+        rPr = rs.getparent()
+        if rs.get(W("val")) in ids and rPr.getparent().tag == W("r") and rPr.find(W("vanish")) is None:
+            _set_child(rPr, "vanish", RPR_ORDER)
 
 
 # ───────────────────────── 段落 / run 格式 ─────────────────────────
@@ -1442,7 +1488,7 @@ def set_ppr(p, tag, **attrs):
 
 _CN = "一二三四五六七八九十百零〇"
 HEADING_NUM = re.compile(
-    r"^\s*(?:\d{1,2}[\.．、](?=(?:1[89]|20)\d\d年|\d{1,2}世纪)|第[%s\d]+[章节部分篇]|\d{1,2}(?:[-－—–]\d{1,2}){1,2}(?=[\s　]|[一-鿿])(?![年月日%%％个种类项岁人次天周倍至到])"
+    r"^\s*(?:\d{1,2}[\.．、](?=(?:1[89]|20)\d\d年|\d{1,2}世纪)|\d{1,2}(?:[\.．]\d{1,2}){1,2}(?=[种类项])|第[%s\d]+[章节部分篇]|\d{1,2}(?:[-－—–]\d{1,2}){1,2}(?=[\s　]|[一-鿿])(?![年月日%%％个种类项岁人次天周倍至到])"
     r"|\d{1,2}(?:[\.．]\d{1,2})*[\.．、]?(?![\d年月日%%％个种类项])"
     r"|[%s]+[、\.．]|[（(][%s\d]+[)）])[\s　]*" % (_CN, _CN, _CN))
 
@@ -1450,6 +1496,30 @@ HEADING_NUM = re.compile(
 # 紧跟在数字后面时，数字多半是题名的一部分（“2型糖尿病”“90后”“3维重建”“1+X证书”“10-K报表”）
 _NUM_WORD = re.compile(r"[A-Za-z](?![A-Za-z])|[后型代维大次级元倍点期线号步阶座岁折流好强星轮度]")
 _NUM_IDIOM = re.compile(r"(?:[2-5]D|[2-6]G|[47]P|[4-9]S|[34]C|4R|5W|[48]K)(?![A-Za-z])(?!公司|企业|集团|银行|语言)|[345]A(?=级|景区|广告)|\d{1,2}[型岁倍]")
+
+
+_HAN_START = re.compile(r"[一-鿿“‘《（【「]")
+
+
+def heading_gap(title):
+    """编号和标题之间打不打空格：标题以汉字开头的不打（Word 自动留 1/4 字，参考论文、学校模板都是这样），
+    以字母、数字开头的打一个（“2.3.1 Spark”，不打就连成一串了）。"""
+    return "" if _HAN_START.match(title) else " "
+
+
+def _numbered_run(items, k):
+    """第 k 个标题所在的级别，别的标题是不是都按 1、2、3… 的顺序编了号（至少还有一个）。"""
+    lv, n, seen = items[k][0], 0, 0
+    for j, (l2, t2) in enumerate(items):
+        if l2 < lv:
+            n = 0
+        elif l2 == lv:
+            n += 1
+            if j != k:
+                if not re.match(r"\s*(?:\d{1,2}[.．])*%d(?!\d)" % n, t2):
+                    return False
+                seen += 1
+    return seen > 0
 
 
 def heading_numbers(items):
@@ -1466,6 +1536,12 @@ def heading_numbers(items):
     for k, ((lv, t), m) in enumerate(zip(items, ms)):
         c[lv - 1] += 1
         c[lv:] = [0] * (3 - lv)
+        # 编号正好是这里该有的号，后面紧跟汉字：“3.1项目概况”“3个案研究”（本脚本排的标题编号后不打空格）。
+        # 一级标题只有一个数字，要同级的标题都像有编号才算（“3种方法的比较”）
+        pre = re.match(r"\s*" + r"[.．]".join(str(x) for x in c[:lv]) + r"(?=[一-鿿“‘《（【「])", t)
+        if pre and (lv > 1 or _numbered_run(items, k)):
+            out.append(pre.end())
+            continue
         num = m.group(0).strip() if m else ""
         if not num or not re.fullmatch(r"\d{1,2}(?:[.．]\d{1,2})*", num):
             out.append(m.end() if m else 0)         # “第一章”“一、”“1.”“1-1”：写法本身就是编号
@@ -1565,7 +1641,7 @@ def _sync_chapter_refs(doc, blocks, changes, rep):
 
 
 def renumber_headings(doc, blocks, rep):
-    """把正文各级标题统一成 1 / 1.1 / 1.1.1（编号为普通文字，后空一格），正文里的“第3章”“3.2节”跟着改。"""
+    """把正文各级标题统一成 1 / 1.1 / 1.1.1（编号为普通文字，和标题的间隔见 heading_gap），正文里的“第3章”“3.2节”跟着改。"""
     c, changes = [0, 0, 0], []
     heads = [b for b in blocks if b.zone == "body" and b.role in ("h1", "h2", "h3")]
     ends = heading_numbers([(int(b.role[1]), para_text(b.el)) for b in heads])
@@ -1579,7 +1655,8 @@ def renumber_headings(doc, blocks, rep):
         number = ".".join(str(x) for x in c[:lv])
         old = para_text(b.el)
         title = old[end:] if end else old.lstrip()
-        new = f"{number} {title.strip()}"
+        gap = heading_gap(title.strip())
+        new = number + gap + title.strip()
         if end:
             changes.append((lv, old[:end], number))
         had_auto = b.el.find(W("pPr") + "/" + W("numPr")) is not None
@@ -1588,9 +1665,11 @@ def renumber_headings(doc, blocks, rep):
             continue
         if new != old or had_auto:
             strip_leading(b.el, end or len(old) - len(old.lstrip()))
-            prepend_text(b.el, number + " ")
+            prepend_text(b.el, number + gap)
             if norm(new) != norm(old):
                 rep.renumbered.append((old.strip()[:40], new[:40]))
+            elif not gap and re.match(r"\s*[\d.]+[\s　]", old):
+                rep.count("标题编号后面不打空格（Word 会自动留出 1/4 字的间隔）")
     _sync_chapter_refs(doc, blocks, changes, rep)
 
 
@@ -2234,9 +2313,9 @@ def rebuild_keywords(b, english, rep):
         styled.append([(v, i) for _, v, i in marks[k:k + len(x)]] if k >= 0 else [(None, False)] * len(x))
         at = k + len(x) if k >= 0 else at
     if english:
-        cased = [title_case(x) for x in parts]
+        cased = [cap_first(x) for x in parts]
         if cased != parts:
-            rep.count("英文关键词的实词首字母改成大写（规范没有规定大小写，照参考论文的写法）")
+            rep.count("英文关键词的第一个字母改成大写，其余照原样（规范没有规定大小写）")
         parts = cased
     label = "Key Words:" if english else "关键词："
     sep = ", " if english else "；"
@@ -2265,19 +2344,15 @@ def rebuild_keywords(b, english, rep):
         rep.warn(f"{'英文' if english else '中文'}关键词有 {len(parts)} 个，规范要求 3—5 个")
 
 
+# 英文虚词：数英文题目的实词时不算
 _SMALL_WORDS = {"a", "an", "the", "and", "or", "nor", "but", "of", "in", "on", "at", "to", "for", "by", "with",
                 "from", "as", "via", "vs", "per"}
 
 
-def title_case(kw):
-    """英文关键词实词首字母大写（虚词小写，已有的大写如 XGBoost、SHAP 不动）。"""
-    words = kw.split(" ")
-    out = []
-    for k, w in enumerate(words):
-        if w and w[0].islower() and (k == 0 or w.lower() not in _SMALL_WORDS) and w == w.lower():    # iPhone、mRNA、pH 的大小写不动
-            w = w[0].upper() + w[1:]
-        out.append(w)
-    return " ".join(out)
+def cap_first(kw):
+    """英文关键词第一个字母大写（“Collaborative filtering”），后面的词照原样。"""
+    w = kw.split(" ")[0]
+    return kw[0].upper() + kw[1:] if w[:1].islower() and w == w.lower() else kw      # iPhone、mRNA、pH 的大小写不动
 
 
 def tab_run():
@@ -2456,8 +2531,6 @@ def text_width(s, size=10.5):
         return s.w
     em = size * 20
     w = 0.0
-    if isinstance(s, _Bold):           # Times New Roman 粗体的字母比常规体宽 6% 左右，数字一样宽
-        w += sum(0.06 * text_width(ch, size) for ch in s if ch.isascii() and ch.isalpha()) + 0.17 * em * s.count("%")
     w += 0.25 * em * len(_AUTO_GAP.findall(s))     # Word 在汉字和西文、数字之间自动空 1/4 字：“10月”“2025年同比”
     for ch in s:
         if unicodedata.east_asian_width(ch) in ("W", "F"):
@@ -2495,8 +2568,8 @@ _PIECE = re.compile(rf"[（《【〔［「〈“‘]*(?:[{_CJK_CH}]|[^\s\u200b{_
 # 汉字逐字可断，空格（含零宽空格）处可断，连续的西文不断开；前括号不落在行尾，后括号、标点不落在行首
 
 
-class _Bold(str):
-    """加粗的文字（表头）：估宽度时西文按粗体算。"""
+class _Head(str):
+    """表头里的文字：列太多、放不下时可以在斜杠后面折行。"""
 
 
 class _Pic(str):
@@ -2724,7 +2797,7 @@ def fit_columns(tbl, header, rep):
     if rows is None or len(width) < 2:
         return CELL_MARGIN, 10.5
     cols, heads = [[] for _ in width], [[] for _ in width]
-    texts = {tc: [_Bold(x) if ri < header else x for x in (x.replace("\u200b", "") for x in _cell_lines(tc))] + _cell_pictures(tc)
+    texts = {tc: [_Head(x) if ri < header else x for x in (x.replace("\u200b", "") for x in _cell_lines(tc))] + _cell_pictures(tc)
              for ri, row in enumerate(rows) for _, _, tc in row}
     for ri, row in enumerate(rows):
         for at, span, tc in row:
@@ -2756,10 +2829,10 @@ def fit_columns(tbl, header, rep):
             clear = fits(size, m)
             if not clear:                # 表头“RMSE/MW”可以在斜杠后面折行，把宽度让给数字
                 for c in (c for part in (cols, heads) for c in part):
-                    c[:] = [_Bold(x.replace("/", "/\u200b")) if isinstance(x, _Bold) else x for x in c]
+                    c[:] = [_Head(x.replace("/", "/\u200b")) if isinstance(x, _Head) else x for x in c]
                 for row in rows[:header]:
                     for at, span, tc in row:
-                        texts[tc] = [_Bold(x.replace("/", "/\u200b")) for x in texts[tc]]
+                        texts[tc] = [_Head(x.replace("/", "/\u200b")) for x in texts[tc]]
                         for t in tc.iter(W("t")):
                             t.text = (t.text or "").replace("\u200b", "").replace("/", "/\u200b")
                 over = sum(_content_widths(cols, pad)[1])
@@ -3742,8 +3815,23 @@ def fit_images(p, rep, limit=None):
     return n
 
 
+def plain_math(rows):
+    """表头原来整行加粗时（以前的版本这样排），里面的公式跟着文字一起取消加粗。只有个别符号加粗的是作者写的矩阵、向量，不动。"""
+    ps = [p for tr in rows for p in tr.iter(W("p"))]
+    runs = [r for p in ps for r in iter_runs(p) if norm("".join(t.text or "" for t in r.findall(W("t"))))]
+    sty = [s for p in ps for s in p.iter(qn("m:sty"))]
+    if not runs or not all(_is_on(r.find(W("rPr")), "b") for r in runs) or any(s.get(qn("m:val")) not in ("b", "bi") for s in sty):
+        return
+    for s in sty:
+        s.set(qn("m:val"), "p" if s.get(qn("m:val")) == "b" else "i")
+    for p in ps:
+        for r in p.iter(qn("m:r")):
+            if r.find(W("rPr")) is not None:
+                _drop(r.find(W("rPr")), "b", "bCs")
+
+
 def bold_math(p):
-    """表头里的公式和同一行的文字一样加粗。"""
+    """和文字一起加粗的公式（Markdown 里写成 **$x$** 的）。"""
     for r in p.iter(qn("m:r")):
         rPr = r.find(qn("m:rPr"))
         if rPr is not None and rPr.find(qn("m:nor")) is not None:
@@ -3840,6 +3928,9 @@ def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
         long_cols = {at for at, span, tc in cells if span == 1 and long[tc]}
         wraps = {tc: at in long_cols if span == 1 else long[tc] for at, span, tc in cells}
     paired = _paired_rows(rows, header)
+    plain_head = len(rows) > header          # 表头不加粗：规范没有规定，照参考论文
+    if plain_head:
+        plain_math(rows[:header])
     for ri, tr in enumerate(rows):
         _drop(tr, "tblPrEx")
         # 行不跨页断开；表头行标成“标题行”，跨页时 Word / WPS 会在下一页重复表头
@@ -3875,7 +3966,7 @@ def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
                     # 有一行放不下的单元格时整列左对齐（居中的几行字参差不齐；Word 存盘时也会把和样式相同的“居中”去掉，
                     # 分不出是不是作者设的）
                     set_ppr(p, "jc", val="left")
-                clean_runs(p, keep_rstyles)
+                clean_runs(p, keep_rstyles, bold="drop" if plain_head and ri < header else "keep")
                 for r in iter_runs(p) if size != 10.5 else ():
                     if r.find(W("rPr")) is None:
                         r.insert(0, OxmlElement("w:rPr"))
@@ -3883,16 +3974,7 @@ def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
                         _set_child(r.find(W("rPr")), tag, RPR_ORDER, val=str(int(size * 2)))
                 if has_tall_math(p) or has_image(p):      # 固定行距会把分式之类裁掉；上下各留 3 磅，免得分母、下限贴着框线和邻行
                     set_ppr(p, "spacing", before=60, after=60, line=400, lineRule="atLeast")
-                if ri < header and len(rows) > header:   # 表头加粗
-                    for r in iter_runs(p):
-                        rPr = r.find(W("rPr"))
-                        if rPr is None:
-                            rPr = OxmlElement("w:rPr")
-                            r.insert(0, rPr)
-                        _set_child(rPr, "b", RPR_ORDER)
-                        _set_child(rPr, "bCs", RPR_ORDER)
-                    bold_math(p)
-    rep.count("表格改为三线表（上下线 1.5 磅、表头线 0.25 磅、无竖线），表头加粗，表内文字五号")
+    rep.count("表格改为三线表（上下线 1.5 磅、表头线 0.25 磅、无竖线），表头不加粗，表内文字五号")
 
 
 # ───────────────────────── 目录 ─────────────────────────
@@ -3938,12 +4020,12 @@ def decl_sign_lines(major="", sid="", sign="", date=""):
 
 
 def decl_sign_layout(p):
-    """签名区在页面右侧、各行右对齐：签名、专业、学号三行的标签右边留 6.5 个字的空白给本人手写，
-    日期行右边留 2.5 个字；行距固定值 20 磅（规范的全文行距）。"""
-    date = not re.match(r"^\s*(毕业论文签名|专业|学号)", para_text(p))
+    """签名区在页面右侧，签名、专业、学号三行的标签左端对齐，从离版心左边 24 个字处起，右边留约 6 个字给本人手写；
+    空白日期行的“年”再往右 3 个字，前面留出写年份的地方（参考论文的排法）。行距固定值 20 磅（规范的全文行距）。"""
+    blank_date = re.match(r"^[\s　]*年", para_text(p))
     set_ppr(p, "spacing", before=0, after=0, line=400, lineRule="exact")
-    set_ppr(p, "ind", left=0, right=600 if date else 1560, firstLine=0, firstLineChars=0)
-    set_ppr(p, "jc", val="right")
+    set_ppr(p, "ind", left=6000 if blank_date else 5760, firstLine=0, firstLineChars=0)
+    set_ppr(p, "jc", val="left")
 
 
 # ───────────────────────── 空行规则 ─────────────────────────
@@ -3968,6 +4050,8 @@ def _gap(a, b):
         return None
     if (ra, rb) in GAP_ZERO:
         return 0
+    if rb == "h1" and b.zone == "body":
+        return 0   # 每章另起一页：上一章以图表结尾时，图表后面的空行不留，免得落到新一页页首、把章标题往下顶一行
     if ra == rb == "decl_body" and para_text(b.el).strip().startswith("特此声明"):
         return 1   # 照封皮模板：“特此声明”与上文空一行
     if ra == rb and ra in ("body", "ref_item") and a.zone == b.zone:
@@ -5074,6 +5158,7 @@ def format_document(doc, blocks, rep, renumber=True, reorder_refs=True):
     _lost_marks(blocks, rep)
     S = ensure_styles(doc)
     keep_rs = _keep_rstyles(doc)
+    pin_hidden(doc)
     strip_sections_and_breaks(doc, blocks)
     unlink_fields(doc, rep)
 
@@ -5121,9 +5206,9 @@ def format_document(doc, blocks, rep, renumber=True, reorder_refs=True):
     # 规范：“摘要”“致谢”字间空一格（一个汉字宽，即一个全角空格）
     fixed_text = {"zh_abs_heading": "摘　要", "en_abs_heading": "Abstract", "ref_heading": "参考文献",
                   "ack_heading": "致　谢"}
-    style_of = {"h1": "h1", "h2": "h2", "h3": "h3", "zh_title": "title", "en_title": "title", "app_sub": "app_sub",
-                "zh_subtitle": "subtitle", "zh_abs_heading": "front", "en_abs_heading": "front",
-                "zh_keywords": "plain", "en_keywords": "plain", "fig_caption": "caption",
+    style_of = {"h1": "h1", "h2": "h2", "h3": "h3", "zh_title": "title", "en_title": "title_en", "app_sub": "app_sub",
+                "zh_subtitle": "subtitle", "zh_abs_heading": "front", "en_abs_heading": "front_en",
+                "zh_keywords": "kw", "en_keywords": "plain", "fig_caption": "caption",
                 "tbl_caption": "caption", "tbl_note": "tbl_note", "tbl_unit": "tbl_note", "ref_heading": "back",
                 "ack_heading": "back", "appendix_heading": "appendix", "appendix_title": "app_title",
                 "ref_item": "ref", "decl_title": "decl", "decl_body": "decl_body", "body": "body",
@@ -5244,11 +5329,10 @@ def format_document(doc, blocks, rep, renumber=True, reorder_refs=True):
         if role in ("zh_keywords", "en_keywords"):
             rebuild_keywords(b, role == "en_keywords", rep)
         if role == "h1" and b.zone == "body" and not has_field(p):
-            m = re.fullmatch(r"(\d{1,2}[ 　]+)([一-鿿])[ 　]*([一-鿿])", para_text(p).strip())
-            new = m and m.group(1) + m.group(2) + "　" + m.group(3)
-            if m and new != para_text(p).strip() and p.find(".//" + W("footnoteReference")) is None:
-                set_para_text(p, new)    # “1 绪论”→“1 绪　论”
-                rep.count("两个字的一级标题字间空一格（如“1 绪　论”）")
+            m = re.fullmatch(r"(\d{1,2}[ 　]*[一-鿿])[ 　]+([一-鿿])", para_text(p).strip())
+            if m and p.find(".//" + W("footnoteReference")) is None:
+                set_para_text(p, m.group(1) + m.group(2))    # “1绪　论”→“1绪论”
+                rep.count("两个字的一级标题去掉字间的空格（规范只要求“摘要”“目录”“致谢”字间空格）")
 
         if role == "figure":
             inline_pictures(p, rep)
@@ -5280,7 +5364,8 @@ def format_document(doc, blocks, rep, renumber=True, reorder_refs=True):
             keep = ("tabs", "jc")
         elif role == "equation" and tab_equation(p):
             rep.count("文字公式：居中、编号（n）靠右")
-        reset_ppr(p, S[style_of[role]], keep=keep)
+        key = {"zh_abs": "abs", "en_abs": "abs_en"}.get(b.zone, "body") if role == "body" else style_of[role]
+        reset_ppr(p, S[key], keep=keep)
         if keep == ("numPr",) and p.find(W("pPr") + "/" + W("numPr")) is not None:      # 列表项：和正文一样首行缩进两字、回行顶格
             set_ppr(p, "ind", left=0, leftChars=0, firstLine=480, firstLineChars=200)
         if centered:
@@ -5324,6 +5409,10 @@ def format_document(doc, blocks, rep, renumber=True, reorder_refs=True):
     stop = stop.get(W("val"), "") if stop is not None else ""
     format_code_blocks(blocks, S, rep, int(stop) if stop.isdigit() and int(stop) >= 120 else 720)
     conform_formulas(doc, blocks, rep)
+    for b in blocks:              # 中文摘要的西文是宋体，宋体没有斜体字形：斜体的变量用 Times New Roman，和正文里的一样
+        for r in iter_runs(b.el) if b.kind == "p" and b.zone == "zh_abs" and b.role in ("body", "zh_keywords") else ():
+            if _is_on(r.find(W("rPr")), "i"):
+                _set_child(r.find(W("rPr")), "rFonts", RPR_ORDER, ascii=TNR, hAnsi=TNR)
     song_symbols(blocks, rep)
     place_units(blocks)
     heads = {"h1", "h2", "h3", "app_sub", "appendix_heading", "appendix_title"}

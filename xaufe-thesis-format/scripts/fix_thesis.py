@@ -174,7 +174,10 @@ class Feat:
         self.capstyle = bool(CAPTION_STYLE.search(name))
         mono = _mono_ratio(p)
         # 句子里夹着一长串等宽字体的函数名（“调用 model.predict_proba(X) 即可。”）仍是正文
-        self.code = bool(self.n) and (bool(CODE_STYLE.search(name)) or mono >= 0.95 or mono >= 0.6 and not any(
+        # 从网页粘贴来的整段中文有时带着“HTML 预设格式”样式，也是正文
+        pasted = "preformatted" in name and len(re.findall(r"[一-鿿]", self.n)) >= max(20, 0.6 * len(self.n)) and re.search(r"[，。；]", self.n) \
+            and all(xf.code_score(ln) is None for ln in xf.para_lines(p))
+        self.code = bool(self.n) and (bool(CODE_STYLE.search(name)) and not pasted or mono >= 0.95 or mono >= 0.6 and not any(
             xf.code_score(ln) is None for ln in xf.para_lines(p)))
         self.heading_look = self.center or _looks_heading(p)
 
@@ -1092,7 +1095,7 @@ def _sign_value(key, v):
 
 
 def normalize_decl_sign(blocks, rep):
-    """声明页签名区统一成 2027 届封皮模板的文字（签名、专业、学号、日期四行，在页面右侧右对齐）。
+    """声明页签名区统一成 2027 届封皮模板的文字（签名、专业、学号、日期四行，在页面右侧、左端对齐）。
     按项读：每项都认得出时才改（一行里写了几项的拆开，如“作者签名：　日期：”）；本人已经填的签名、专业、学号、日期照搬，
     模板占位字当空。有认不出的行时保持原样，并提示。"""
     heads = [b for b in blocks if b.role == "decl_title" and b.kind == "p" and norm(b.text)]
@@ -1157,7 +1160,7 @@ def normalize_decl_sign(blocks, rep):
         return
     for b in signs[len(lines):]:
         xf.set_para_text(b.el, "")
-    rep.count("声明页签名区统一成学校封皮模板的写法（签名、专业、学号、日期四行，在页面右侧右对齐，已填的内容照搬）")
+    rep.count("声明页签名区统一成学校封皮模板的写法（签名、专业、学号、日期四行，在页面右侧、左端对齐，已填的内容照搬）")
 
 
 _EN_CAPTION = re.compile(r"^[\s　]*(Figure|Fig\.?|Table|Tab\.?)[\s　]*(\d+(?:[.\-－—–]\d+)?)(?!\d)[\s　.．:：、]*", re.I)
@@ -1338,6 +1341,7 @@ def main():
     prepare.warn_comments(doc, rep)
     prepare.endnotes_to_footnotes(doc, rep)
     prepare.merge_continued_tables(doc, rep)
+    prepare.split_picture_captions(doc, rep)
     xf.write_label_numbers(doc, rep)
     chinese_labels(doc, rep)
     word_labels(doc, rep)
@@ -1350,6 +1354,8 @@ def main():
     if os.path.abspath(a.output) == os.path.abspath(a.input):
         sys.exit("输出文件不能与输入相同，原文件需要保留")
 
+    xf.compute_zones(blocks)
+    comments = prepare.comment_places(doc, blocks)
     blocks = add_declaration(restructure(doc, blocks, rep), rep)
     blocks = prepare.unwrap_textboxes(doc, blocks, rep)
     normalize_decl_sign(blocks, rep)
@@ -1360,6 +1366,7 @@ def main():
     blocks = xf.format_document(doc, blocks, rep, renumber=not a.keep_heading_numbers,
                                 reorder_refs=not a.keep_ref_order)
     xf.italic_variables(blocks, rep)
+    prepare.restore_comments(doc, comments)
     if _deps.busy(a.output):
         sys.exit(_deps.busy(a.output))
     os.makedirs(os.path.dirname(os.path.abspath(a.output)), exist_ok=True)
