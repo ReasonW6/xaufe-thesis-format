@@ -127,6 +127,6 @@ $$ \hat{\beta} = (X^T X)^{-1} X^T y $$
 | 字体 | `\mathrm{d}`（正体）`\mathbf{x}`（粗体）`\mathbb{R}` `\mathcal{L}` `\text{中文说明}` |
 | 符号 | 希腊字母 `\alpha … \Omega`，`\leq \geq \neq \approx \times \cdot \pm \infty \partial \in \to \Rightarrow` 等 |
 
-规范要求变量用斜体，微分号 d、圆周率 π、自然底数 e、矩阵转置 T 用正体。积分里的 `dx`、分式里的 `dy/dx`、`e^{…}`、上标单独的 `T`、`\pi` 会自动用正体；其他地方要正体就写 `\mathrm{…}`。
+规范要求变量用斜体，微分号 d、圆周率 π、自然底数 e、矩阵转置 T 用正体。积分里的 `dx`、分式里的 `dy/dx`、`e^{…}`、上标单独的 `T`、`\pi` 会自动用正体；其他地方要正体就写 `\mathrm{…}`。变量名不要写成正体：多字母的直接写 `Roa_{it}`，`\mathrm{…}` 留给缩写（`\mathrm{VaR}_t`）。
 
 公式编号按全文顺序自动编（附录里另编，如“附录1-1”），正文里引用写“式（1）”即可。认不出的 LaTeX 命令会原样放进 Word 公式，报告里会提示去 Word 里核对。`\tag{…}`、`\label{…}` 用不着写，写了会去掉。

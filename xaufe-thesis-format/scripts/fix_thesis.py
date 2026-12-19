@@ -488,13 +488,16 @@ def _pattern_level(f, scheme, h1_count):
         return None
     if re.match(r"^\s*(?:Chapter|CHAPTER)\s*(?:\d{1,2}|%s)(?![A-Za-z])" % xf.EN_CHAP_NUM, f.text) and (f.heading_look or f.center):
         return 1                        # 英语专业论文没套标题样式的“Chapter One Introduction”
-    if scheme == "cn_sec":
-        # “第一章 / 第一节 / 一、/（一）”：第三级是“一、”，“（一）”是第四级，按规范就是正文
+    if scheme in ("cn_sec", "cn_sec_paren"):
+        # “第一章 / 第一节 / 一、/（一）”：第三级是“一、”，“（一）”是第四级，按规范就是正文。
+        # 全文没有“一、”的（“第一章 / 第一节 /（一）”，cn_sec_paren），第三级是“（一）”
         if re.match(r"^第[%s\d]+章" % CN_NUM, n):
             return 1
         if re.match(r"^第[%s\d]+节" % CN_NUM, n) and (f.heading_look or len(n) <= 25):
             return 2
         if re.match(r"^[%s]+、" % CN_NUM, n):
+            return 3
+        if scheme == "cn_sec_paren" and re.match(r"^[（(][%s]+[)）]" % CN_NUM, n) and (f.heading_look or len(n) <= 25):
             return 3
         return None
     if scheme == "cn_chap":
@@ -557,7 +560,7 @@ def detect(doc, blocks, forced=None):
         1 for f in feats if f.level == 1) >= 1 and any(f.level == 2 and not re.match(r"^[（(]?[%s]+[、)）]" % CN_NUM, f.n)
                                                        for f in short)
     if arabic == 0 and sec and (cn >= 1 or chap >= 1):     # 只有“第一章 / 第一节”两级、没有“一、”的也是
-        scheme = "cn_sec"
+        scheme = "cn_sec" if cn or any(f.level == 3 for f in short) else "cn_sec_paren"
     elif arabic == 0 and chap >= 1 and cn >= 1:
         scheme = "cn_chap"
     elif cn >= 2 and arabic == 0:
@@ -568,6 +571,18 @@ def detect(doc, blocks, forced=None):
                     or core(f.n).lower() == "abstract"
                     or re.match(r"^[【\[［]?(?:内容)?摘要[】\]］]?[:：]|^[【\[［]?abstract[】\]］]?[:：]", f.n, re.I)
                     for f in feats)   # “摘要：正文……”写在同一段也算有摘要（封面题目/信息行才认得出）
+
+    dotted, ended = {}, {}             # 手打编号的标题（1.1、2.3.1）→ 在第几段；ended：末尾带句号的短句
+    for k, f in enumerate(feats):
+        if k not in toc_span and f.n and len(f.n) <= 40 and (m := re.match(r"^(\d{1,2}(?:[\.．]\d{1,2}){1,2})(?![\.．\d%％倍亿]|万元)", f.n)):
+            (ended if f.n[-1] in END_PUNCT else dotted).setdefault(tuple(int(x) for x in re.split(r"[\.．]", m.group(1))), k)
+
+    def number_fits(i, num, look):
+        """末尾带句号的“1.1……。”是不是标题：别处没有同号的标题；不像标题（没加粗）的，还要前后编号都接得上。
+        “2.3倍的增长来自线上渠道。”“1.1版本上线后运行平稳。”是正文。"""
+        before, after = num[:-1] + (num[-1] - 1,), num[:-1] + (num[-1] + 1,)
+        return num not in dotted and (look or ended.get(num) == i and (num[-1] == 1 or min(dotted.get(before, i), ended.get(before, i)) < i)
+                                      and max(dotted.get(after, -1), ended.get(after, -1)) > i)
 
     def prev_content(i):
         j = i - 1
@@ -850,9 +865,9 @@ def detect(doc, blocks, forced=None):
         if lv is None or lv > 3:
             lv, why = (None, "") if lv else (_pattern_level(f, scheme, h1_count), "编号形式像标题")
         # “1．1 研究背景。”：标题末尾多打了句号。不认作标题的话，后面的“1.2”会被重新编成“1.1”，编号就错了
-        m = re.match(r"^(\d{1,2})[\.．]\d{1,2}(?:[\.．]\d{1,2})?(?![\d%％])", n) if not lv and zone == "body" else None
-        if m and n[-1] in "。.．" and len(n) <= 31 and not re.search(r"[。；;，,：:！？!?]", n[:-1]) and int(m.group(1)) == h1_count \
-                and (f.heading_look or len(n) <= 20):
+        m = re.match(r"^((\d{1,2})[\.．]\d{1,2}(?:[\.．]\d{1,2})?)(?![\d%％倍亿]|万元)", n) if not lv and zone == "body" else None
+        if m and n[-1] in "。.．" and len(n) <= 31 and not re.search(r"[。；;，,：:！？!?]", n[:-1]) and int(m.group(2)) == h1_count \
+                and number_fits(i, tuple(int(x) for x in re.split(r"[\.．]", m.group(1))), f.heading_look):
             g = copy.copy(f)
             g.n, g.text = n[:-1], f.text.rstrip()[:-1]
             lv = _pattern_level(g, scheme, h1_count)
@@ -1425,6 +1440,7 @@ def main():
     prepare.warn_comments(doc, rep)
     prepare.endnotes_to_footnotes(doc, rep)
     prepare.merge_continued_tables(doc, rep)
+    prepare.unwrap_picture_tables(doc, rep)
     prepare.split_picture_captions(doc, rep)
     xf.write_label_numbers(doc, rep)
     chinese_labels(doc, rep)
@@ -1442,9 +1458,10 @@ def main():
     if dots:
         rep.warn(f"有 {len(dots)} 个标题末尾打了句号（如“{dots[0]}”），已按标题排、句号原样保留：标题末尾一般不加标点，请确认后在 Word 里删掉")
     xf.compute_zones(blocks)
-    # 从 PDF、知网复制的正文：每行一个回车，句子从中间断开，排版后每一行都首行缩进。接成一段会动原文的分段，只提示
+    # 从 PDF、知网复制的正文：每行一个回车，句子从中间断开，排版后每一行都首行缩进。接成一段会动原文的分段，只提示。
+    # 停在逗号上，或者前面有句号、后一句没写完的才算：条目、访谈这类没写句号的短段不是断开的
     cut = [b for b, nb in zip(blocks, blocks[1:]) if b.kind == nb.kind == "p" and b.role == nb.role == "body" and b.zone == "body"
-           and len(norm(b.text)) >= 15 and re.search(r"[一-鿿A-Za-z0-9，、]$", norm(b.text))
+           and len(norm(b.text)) >= 15 and re.search(r"[，、]$|[。！？；].*[一-鿿A-Za-z0-9]$", norm(b.text))
            and not re.match(r"^(?:[（(]?[\d一二三四五六七八九十]+[)）.、．]|[①-⑳]|[-•·])", norm(nb.text))]
     if cut:
         rep.warn(f"有 {len(cut)} 段正文在句子中间断开、下一段接着写（如“…{norm(cut[0].text)[-12:]}”），"

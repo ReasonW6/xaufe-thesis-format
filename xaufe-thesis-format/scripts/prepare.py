@@ -426,6 +426,32 @@ def unwrap_textboxes(doc, blocks, rep):
     return out
 
 
+def unwrap_picture_tables(doc, rep):
+    """用单格表格居中或加框的图（格子里只有图，图题在格子里或紧跟在表后）：把图拿出来，按普通插图排。
+    留在表格里的话，图和上文之间不空行、图题和图之间反而空一行。"""
+    n = 0
+    is_cap = lambda p: (m := xf.CAPTION_RE.match(xf.para_text(p).strip())) is not None and m.group(2) == "图" and len(xf.para_text(p).strip()) <= 60
+    for tbl in list(doc.element.body.iterchildren(W("tbl"))):
+        cells = list(tbl.iter(W("tc")))
+        if len(cells) != 1 or tbl.find(".//" + W("tc") + "/" + W("tbl")) is not None:
+            continue
+        ps = cells[0].findall(W("p"))
+        pics = [p for p in ps if xf.has_picture(p) and not xf.para_text(p).strip()]
+        words = [p for p in ps if xf.para_text(p).strip() or xf.has_math(p)]
+        after = tbl.getnext()
+        while after is not None and after.tag == W("p") and not xf.para_text(after).strip() and not xf.has_picture(after) \
+                and after.find(W("pPr") + "/" + W("sectPr")) is None:
+            after = after.getnext()
+        if not pics or len(words) > 1 or words and not is_cap(words[0]) or not words and not (after is not None and after.tag == W("p") and is_cap(after)):
+            continue
+        for p in pics + words:                   # 图在上、图题在下
+            tbl.addprevious(p)
+        tbl.getparent().remove(tbl)
+        n += 1
+    if n:
+        rep.count("放在单格表格里的图拿出来，按普通插图排（去掉外面的表格框）", n)
+
+
 def split_picture_captions(doc, rep):
     """图片和图题写在同一段里的（图片后面直接打“图6 ×××”，没有回车），拆成图片一段、图题一段。"""
     n = 0

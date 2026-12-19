@@ -3297,19 +3297,46 @@ def _upright(r):
         x.get(qn("m:val")) == "p" for x in rPr.findall(qn("m:sty"))))
 
 
-def _indexed_names(om):
+def _has_slanted(om):
+    """公式里有没有斜体的字母：没有，就是整条公式都没设斜体。"""
+    return any(re.search(r"[A-Za-z\u03b1-\u03c9]", "".join(t.text or "" for t in r.findall(qn("m:t")))) and not _upright(r) for r in om.iter(qn("m:r")))
+
+
+def _indexed_names(om, upright=False):
     """公式里带着下标 i、t、it、t−1 的多字母名称（计量论文的 Entre_it、lnGDP_it）：按个体、时期取值，是变量。
-    作者在公式里把名称设成正体的（正体的 VaR_t）是缩写，不算。"""
+    作者在公式里特意设成正体的（正体的 VaR_t，别的字母是斜体）是缩写，不算；upright=True 时只返回这一种。
+    整条公式都是正体的，是没顾上设斜体，照样算变量。"""
     out = set()
+    chosen = _has_slanted(om)
     for s in (x for tag in ("m:sSub", "m:sSubSup") for x in om.iter(qn(tag))):
         e, sub = ("".join(t.text or "" for t in s.find(qn(k)).iter(qn("m:t"))).strip() for k in ("m:e", "m:sub"))
         rs = list(s.find(qn("m:e")).iter(qn("m:r")))
-        if rs and all(_upright(r) for r in rs):
+        if upright != bool(chosen and rs and all(_upright(r) for r in rs)):
             continue
         if re.fullmatch(r"[A-Za-z]{2,}", e) and re.search(r"[a-z]", sub) and is_index(sub):
             out.add(re.sub(r"^(?:ln|log|lg)(?=[A-Z])", "", e))
             out.add(e)
     return out
+
+
+def slant_variables(blocks):
+    """规范：“代表变量的英文字母必须用斜体”。计量公式里明明是变量、却设成正体的，去掉正体设置（随后由 omml.conform 排成斜体）：
+    变量定义表里列了的（Roa）；整条公式都没设斜体的，连同单个字母和下标 i、t。返回改过的公式。"""
+    names, changed = variable_names(blocks), []
+    for b in blocks:
+        for om in b.el.iter(qn("m:oMath")) if b.el is not None else ():
+            loose = not _has_slanted(om) and bool(_indexed_names(om))
+            hit = False
+            for r in (r for r in om.iter(qn("m:r")) if _upright(r)):
+                t = "".join(x.text or "" for x in r.findall(qn("m:t"))).strip()
+                if re.sub(r"^(?:ln|log|lg)(?=[A-Z])", "", t) in names or loose and (
+                        re.fullmatch(r"[A-Za-z\u03b1-\u03c9]", t) or t and r.getparent().tag == qn("m:sub") and is_index(t)):
+                    for x in r.find(qn("m:rPr")).findall(qn("m:nor")) + r.find(qn("m:rPr")).findall(qn("m:sty")):
+                        x.getparent().remove(x)
+                    hit = True
+            if hit:
+                changed.append(om)
+    return changed
 
 
 # 说法本身就是通用缩写的，正文里照常用正体（公式里带下标时仍是变量）
@@ -3322,11 +3349,12 @@ _STAT_WORDS = {"Min", "Max", "Mean", "Std", "SD", "SE", "Obs", "Median", "YES", 
 
 def variable_names(blocks):
     """多字母的变量名（Lev、Size、DIF）：公式里带下标 i、t 的；变量定义表“变量符号”那一列里的；等式右边用到它们时，左边那个也是。"""
-    indexed, tokens, sides = set(), set(), []
+    indexed, tokens, sides, abbrs = set(), set(), [], set()
     word = r"(?<![A-Za-z])[A-Za-z]{2,}(?![A-Za-z])"
     for b in blocks:
         for om in b.el.iter(qn("m:oMath")) if b.el is not None else ():
             indexed |= _indexed_names(om)
+            abbrs |= _indexed_names(om, True)
             t = "".join(x.text or "" for x in om.iter(qn("m:t")))
             got = set(re.findall(word, t))
             tokens |= got
@@ -3346,7 +3374,7 @@ def variable_names(blocks):
                 m = re.fullmatch(r"(?:ln|log|lg|Ln)?([A-Z][A-Za-z]*\d?)", tc)         # lnIncome：ln 是函数，变量是 Income
                 if m and len(m.group(1)) > 1:
                     listed.add(m.group(1))
-    names = indexed | (listed if indexed & listed or tokens & listed else set())
+    names = indexed | (listed if (indexed | tokens | abbrs) & listed else set())
     names |= {a for a, rest in sides if rest & names}
     # 回归表的列名、行名里和已知变量排在一起的（FC、KZ、WW）：也是变量
     known = {re.sub(r"\d$", "", x) for x in names}
@@ -3365,6 +3393,7 @@ def variable_names(blocks):
 def conform_formulas(doc, blocks, rep):
     """规范：“公式中的字体字号要与正文中的一致”“代表变量的英文字母必须用斜体，其它用正体”。"""
     import omml
+    slant_variables(blocks)
     text = lambda b: "".join(t.text or "" for t in b.el.iter(W("t"))) if b.kind in ("p", "tbl") else ""
     singles, indexed, index_subs = set(), set(), set()
     for b in blocks:
@@ -3601,16 +3630,17 @@ def _italic_in_para(p, letters, classes=(), after_eq=False, names=None):
     return found
 
 
-_SCRIPT = r"(?:\{[^{}]{1,12}\}|(?!(?:id|no|to|is|db)\b)[A-Za-z0-9+*]{1,2}(?![A-Za-z0-9])|[ijklmnt]{3}(?![A-Za-z0-9])|[\u03b1-\u03c9](?![A-Za-z0-9\u03b1-\u03c9])|(?:min|max|avg|mean|std|in|out|total|real|true|pred|rated|train|test|val|param|model)(?![A-Za-z0-9]))"
+_SCRIPT = r"(?:\{[^{}]{1,12}\}|(?!(?:id|no|to|is|db)\b)[A-Za-z0-9+*]{1,2}(?![A-Za-z0-9])|(?!int(?![A-Za-z0-9]))[ijklmnt]{3}(?![A-Za-z0-9])|[\u03b1-\u03c9](?![A-Za-z0-9\u03b1-\u03c9])|(?:min|max|avg|mean|std|in|out|total|real|true|pred|rated|train|test|val|param|model)(?![A-Za-z0-9]))"
 _PLAIN_SCRIPT = re.compile(rf"(?<![A-Za-z0-9_\\/.\-^])(?P<v>[A-Za-z\u03b1-\u03c9\u0391-\u03a9])(?P<s>(?:[_^]{_SCRIPT}){{1,2}})(?![_^(\[]|\.[A-Za-z])")
 
 
-def plain_scripts(paras, letters, rep, names=()):
+def plain_scripts(paras, letters, rep, names=(), upright=()):
     """正文、表格里写成 x_t、h_{t-1}、R^d 的变量：换成真正的上下标（公式里用到的字母、希腊字母，或写了花括号的）。
-    names：公式里带下标的多字母变量名（EX、GDP）：正文里写成“EX_jt”“lnGDP_jt”的同样换成上下标，名称用斜体（和公式里一致）。"""
+    names：公式里带下标的多字母变量名（EX、GDP）：正文里写成“EX_jt”“lnGDP_jt”的同样换成上下标，名称用斜体（和公式里一致）。
+    upright：公式里特意设成正体的缩写（VaR）：下标照样换，名称保持正体。"""
     rx = _PLAIN_SCRIPT
-    if names:
-        alts = "|".join(sorted(map(re.escape, names), key=len, reverse=True))
+    if names or upright:
+        alts = "|".join(sorted(map(re.escape, {*names, *upright}), key=len, reverse=True))
         rx = re.compile(rf"(?<![A-Za-z0-9_\\/.\-^])(?:(?:ln|log|lg)(?=(?:{alts})[_^]))?(?P<v>{alts}|[A-Za-z\u03b1-\u03c9\u0391-\u03a9])"
                         rf"(?P<s>(?:[_^]{_SCRIPT}){{1,2}})(?![_^(\[]|\.[A-Za-z])")
     n = 0
@@ -3627,7 +3657,7 @@ def plain_scripts(paras, letters, rep, names=()):
                     if not (v in letters or len(v) > 1 or not v.isascii() or re.search(r"[{^]", m.group("s"))
                             or re.fullmatch(_INDEX, m.group("s")[1:])):
                         continue
-                    parts += [(text[pos:m.start("v")], None, False), (v, None, True)]
+                    parts += [(text[pos:m.start("v")], None, False), (v, None, v not in upright or v in names)]
                     for mark, s in re.findall(rf"([_^])({_SCRIPT})", m.group("s")):
                         s = re.sub(r"(?<![A-Za-z0-9])-|(?<=[a-z])-(?=\d)", "−", s.strip("{}"))
                         s = re.sub(r"−(?=\d)", "−\u200d", s)              # 和别处的负号一样，不在后面断行
@@ -3673,7 +3703,7 @@ def italic_variables(blocks, rep):
     plain_scripts([p for b in blocks if b.zone in ("body", "appendix") and (
         b.kind == "p" and b.role in ("body", "tbl_note") or b.kind == "tbl" and b.role != "eq_tbl" and not is_equation_table(b.el))
         for p in ([b.el] if b.kind == "p" else b.el.iter(W("p")))], _formula_letters(blocks), rep,
-        {x for b in blocks for om in (b.el.iter(qn("m:oMath")) if b.el is not None else ()) for x in _indexed_names(om)})
+        *({x for b in blocks for om in (b.el.iter(qn("m:oMath")) if b.el is not None else ()) for x in _indexed_names(om, up)} for up in (False, True)))
     letters, classes, done = _formula_letters(blocks), _class_prefixes(blocks), []
     every = sorted(variable_names(blocks), key=len, reverse=True)
     # GDP、FDI 这类说法在正文里照常用正体，只有明说是变量的（“FDI 的系数”“lnGDP”）和表格里单独占一格的才用斜体

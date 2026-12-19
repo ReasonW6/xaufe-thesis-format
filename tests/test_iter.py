@@ -1370,12 +1370,31 @@ d, rep, chk = fix(draft(b30))
 ok("从 PDF 复制、句子中间断开的段落只提示，不接、不丢字", "有 2 段正文在句子中间断开" in rep and has(d, "他们成长于互联网时代，") and has(d, "超过30%"), rep[-700:])
 
 
-def b31(d):                    # 人资稿：图片放在 1×1 表格里居中，图题写在表格下面
+def b31(d):                    # 图片和说明文字放在表格里排版
     d.add_paragraph("组织架构见图1[1][2][3][4]。")
-    t = d.add_table(1, 1)
-    t.cell(0, 0).paragraphs[0].add_run().add_picture(png(300, 150), width=Cm(12))
+    t = d.add_table(1, 2)
+    t.cell(0, 0).paragraphs[0].add_run().add_picture(png(300, 150), width=Cm(6))
+    t.cell(0, 1).text = "公司实行直线职能制，下设五个部门。"
     center(d.add_paragraph("图1 组织架构"))
     d.add_paragraph("由图1可知，公司实行直线职能制。")
+
+
+def b37(d):                    # 人资稿：图片放在 1×1 表格里居中；图1 的图题在表格下面，图2 的在格子里
+    d.add_paragraph("组织架构见图1，流程见图2[1][2][3][4]。")
+    d.add_table(1, 1).cell(0, 0).paragraphs[0].add_run().add_picture(png(300, 150), width=Cm(12))
+    center(d.add_paragraph("图1 组织架构"))
+    d.add_paragraph("由图1可知，公司实行直线职能制。")
+    c = d.add_table(1, 1).cell(0, 0)
+    c.paragraphs[0].add_run().add_picture(png(300, 151), width=Cm(12))
+    c.add_paragraph("图2 业务流程")
+    d.add_paragraph("由图2可知，流程分三步。")
+
+
+d, rep, chk = fix(draft(b37))
+st = {t: nm(d, p.find(W("pPr") + "/" + W("pStyle")).get(W("val"))) for t, p in paras(d) if p.find(W("pPr") + "/" + W("pStyle")) is not None}
+pp = [p for p in d.element.body.iterchildren(W("p")) if p.find(".//" + W("drawing")) is not None and (s := p.find(W("pPr") + "/" + W("pStyle"))) is not None and nm(d, s.get(W("val"))) == "图片"]
+ok("单格表格里的图拿出来按普通插图排：图紧挨着图题，图题是题注", len(pp) == 2 and [xf.para_text(p.getnext()) for p in pp] == ["图1 组织架构", "图2 业务流程"]
+   and not any(t._tbl.find(".//" + W("drawing")) is not None for t in d.tables) and st.get("图1 组织架构", "").lower() == "caption", (len(pp), st))
 
 
 d, rep, chk = fix(draft(b31))
@@ -1394,6 +1413,75 @@ def b32(d):                    # 农经稿：只有“第一章 / 第一节”�
 d, rep, chk = fix(draft(b32, heads=False))
 T = texts(d)
 ok("只有“第一章 / 第一节”两级的稿子：“第一节”认作二级标题，编成 1.1、3.1", {"1绪论", "1.1研究背景", "2文献综述", "3模型设定", "3.1倾向得分匹配"} <= set(T), T)
+
+
+def b33(d):                    # “第一章 / 第一节 /（一）”，中间没有“一、”：第三级是“（一）”
+    for t, bold in (("第一章 绪论", True), ("第一节 研究背景", True), ("（一）现实背景", True), ("背景正文，说明研究的现实背景[1][2]。", False), ("（二）理论背景", True),
+                    ("理论正文。", False), ("第二章 文献综述", True), ("第一节 国外研究", True), ("综述正文如下：", False), ("（一）提出了新的指标体系，拓展了已有研究[3][4]。", False)):
+        d.add_paragraph().add_run(t).bold = bold
+
+
+d, rep, chk = fix(draft(b33, heads=False))
+T = texts(d)
+ok("“第一章 / 第一节 /（一）”的稿子：“（一）”是三级标题；正文里带句号的“（一）……”不是",
+   {"1.1研究背景", "1.1.1现实背景", "1.1.2理论背景", "2.1国外研究", "（一）提出了新的指标体系，拓展了已有研究[3][4]。"} <= set(T), T)
+
+
+def b34(d):                    # 没加粗的标题末尾带句号；正文句子以“2.3倍”“1.1版本”开头
+    for t in ("1 绪论", "1.1 研究背景。", "背景正文，说明研究的现实背景[1][2]。", "1.2 研究意义", "意义正文。", "1.1版本的系统上线后运行平稳。", "2 模型", "2.1 模型选择",
+              "2.3倍的增长来自线上渠道。", "选择正文[3][4]。", "2.2 模型训练。", "训练正文。", "2.3 模型评价", "评价正文。"):
+        d.add_paragraph(t)
+
+
+d, rep, chk = fix(draft(b34, heads=False))
+T = texts(d)
+ok("末尾带句号的标题要编号接得上才算；“2.3倍的增长……。”“1.1版本……。”是正文，不加编号",
+   {"1.1研究背景。", "1.2研究意义", "2.1模型选择", "2.3倍的增长来自线上渠道。", "1.1版本的系统上线后运行平稳。", "2.2模型训练。", "2.3模型评价"} <= set(T), T)
+
+
+def b38(d):                    # 每个小标题都没加粗、都带句号
+    for t in ("1 绪论", "1.1 研究背景。", "背景正文，说明研究的现实背景[1][2]。", "1.2 研究意义。", "意义正文[3][4]。", "1.3 研究方法。", "方法正文。"):
+        d.add_paragraph(t)
+
+
+d, rep, chk = fix(draft(b38, heads=False))
+ok("小标题都带句号、都没加粗：编号接得上的照样认作标题", {"1.1研究背景。", "1.2研究意义。"} <= {t for t, p in paras(d) if has_outline(d, p)}, [(t, has_outline(d, p)) for t, p in paras(d)][-14:])
+
+
+def b35(d):                    # 计量稿：整条公式都是正体（没顾上设斜体）；字段名 m_int 不是下标变量
+    u = lambda t: f'<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>{t}</m:t></m:r>'
+    s = lambda a: f'<m:sSub><m:e>{u(a)}</m:e><m:sub>{u("it")}</m:sub></m:sSub>'
+    d.add_paragraph("模型设定见式（1）[1][2][3][4]。")
+    d.add_paragraph()._p.append(parse_xml(f'<m:oMath {nsdecls("m")}>{s("Entre")}{u("=")}{s("Digital")}{u("+")}{s("Size")}</m:oMath>'))
+    d.paragraphs[-1].add_run("\t（1）")
+    d.add_paragraph("其中，Entre为创业活跃度，Digital为数字经济指数，字段m_int不变。")
+
+
+d, rep, chk = fix(draft(b35))
+p = next(p for t, p in paras(d) if t.startswith("其中，Entre"))
+up = ["".join(t.text or "" for t in r.iter(M("t"))) for r in d.element.body.iter(M("r")) if r.find(W("rPr") + "/" + W("i")) is None]
+ok("整条公式都没设斜体的计量模型：公式和正文里的变量都改成斜体；字段名 m_int 不动", its(p) == "EntreDigital" and has(d, "m_int") and set(up) <= {"=", "+"}, (its(p), up))
+
+
+def b36(d):                    # 访谈、条目：没写句号的短段，不是从 PDF 复制断开的
+    for t in ("系统采用以下关键技术完成前端与后端的数据交互工作", "访谈者：您平时主要通过哪些渠道了解学校的实验室预约信息", "受访者：我一般看公众号，有时候也会在班级群里问一下同学",
+              "甲方应当按照合同约定的时间向乙方支付全部的服务费用", "以上为访谈和条款摘录[1][2][3][4]。"):
+        d.add_paragraph(t)
+
+
+d, rep, chk = fix(draft(b36))
+ok("没写句号的条目、访谈不提示“句子中间断开”", "句子中间断开" not in rep, rep[-600:])
+
+md = ("---\n题目: 测试\n---\n# 摘要\n甲。\n关键词：甲\n# 绪论\n变量见表1，缩写VaR不变。\n表：变量定义\n| 变量名称 | 变量符号 |\n| --- | --- |\n| 业绩 | Roa |\n**表示学习**可以缓解稀疏问题。\n"
+      "由表1可见，模型为：\n$$ \\mathrm{Roa}_{it} = \\alpha_0 + \\mathrm{VaR}_{it} $$\n其中 Roa 为业绩。\n# 致谢\n感谢。\n")
+open(os.path.join(TMP, "r.md"), "w", encoding="utf-8").write(md)
+run("build_thesis.py", os.path.join(TMP, "r.md"), "-o", os.path.join(TMP, "r.docx"))
+d = Document(os.path.join(TMP, "r.docx"))
+up = {"".join(t.text or "" for t in r.iter(M("t"))): r.find(W("rPr") + "/" + W("i")) is not None for r in d.element.body.iter(M("r"))}
+P = {t[:4]: p for t, p in paras(d)}
+ok("变量定义表里列了的变量，公式写成 \\mathrm 也排成斜体，和正文一致；没列的缩写（VaR）照旧正体",
+   up.get("Roa") is True and up.get("VaR") is False and its(P["其中 R"]) == "Roa" and "VaR" not in its(P["变量见表"]), (up, list(P)))
+ok("表格后面的“**表示学习**……”是正文，不是解释星号的表注", nm(d, P["表示学习"].find(W("pPr") + "/" + W("pStyle")).get(W("val"))) == "论文正文", list(P))
 
 
 print("十、再修一遍，结果不变")
@@ -1430,7 +1518,7 @@ for name, body, kw in (("编号和表注", b3, {}), ("文献", b5, {}), ("宽表
                        ("伪代码后的标题", b15, {"heads": False}), ("标题间隔", b17, {"heads": False}), ("封面校名和日期", b19, {}),
                        ("英语专业稿", b20, {"ack": "Acknowledgements"}), ("居中的文字公式", b21, {}), ("带等号但不是公式", b24, {}), ("没加粗的三级标题", b22, {"heads": False}),
                        ("英语专业稿二", b23, {"heads": False, "refhead": "Works Cited", "appendix": app_en, "ack": "Acknowledgments"}),
-                       ("下标变量和带句号的标题", b25, {"heads": False}), ("正体的缩写和希腊字母下标", b26, {}), ("表下的样本量和符号注", b27, {}), ("手打的续表", b28, {}), ("表格里的图", b31, {}), ("章节两级", b32, {"heads": False})):
+                       ("下标变量和带句号的标题", b25, {"heads": False}), ("正体的缩写和希腊字母下标", b26, {}), ("表下的样本量和符号注", b27, {}), ("手打的续表", b28, {}), ("表格里的图", b31, {}), ("单格表格里的图", b37, {}), ("章、节、（一）", b33, {"heads": False}), ("没加粗、带句号的标题", b34, {"heads": False}), ("整条正体的公式", b35, {}), ("没写句号的条目", b36, {}), ("章节两级", b32, {"heads": False})):
     d1, _, _ = fix(draft(body, **kw))
     one = os.path.join(TMP, "one.docx")
     d1.save(one)

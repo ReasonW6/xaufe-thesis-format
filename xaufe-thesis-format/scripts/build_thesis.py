@@ -708,11 +708,13 @@ class Builder:
         if unused:
             self.rep.warn(f"脚注 {'、'.join(f'[^{k}]' for k in unused)} 定义了但正文里没有用到，没有输出")
         blocks = xf.format_document(self.doc, self.blocks, self.rep)
+        for om in xf.slant_variables(blocks):
+            omml.conform(om)
         xf.italic_variables(blocks, self.rep)
         return blocks
 
 
-SIG_NOTE = re.compile(r"^[*＊]{1,3}\s*(?:[pP]\s*[<＜≤]|[、,，]\s*[*＊]|(?:分别)?表示)")   # 表格下面解释显著性星号的表注
+SIG_NOTE = re.compile(r"^[*＊]{1,3}\s*(?:[pP]\s*[<＜≤]|[、,，]\s*[*＊]|(?:分别)?表示(?=\s|[pP\d]|在|通过|达到|显著|系数|结果))")   # 表格下面解释显著性星号的表注
 
 
 def main():
