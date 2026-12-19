@@ -1234,6 +1234,66 @@ d2, _, _ = fix(os.path.join(TMP, "b.docx"))
 ok("附录标题带年份也认作附录标题，再修一遍还是", sty(d, "2024年客户满意度调查问卷") == sty(d2, "2024年客户满意度调查问卷") == ["附录题目"]
    and sty(d, "H公司2024年存货分类") == sty(d2, "H公司2024年存货分类") == ["附录题目"], (sty(d, "2024年客户满意度调查问卷"), sty(d2, "H公司2024年存货分类")))
 
+def b25(d):                    # 国贸、物流稿：正文里照抄公式的 EX_jt、x_ijk；“1．1 研究背景。”标题末尾打了句号
+    for t, bold in (("1 绪论", True), ("1．1 研究背景。", True), ("背景正文，说明研究的现实背景[1][2]。", False), ("1．2研究意义", True),
+                    ("意义正文，说明研究的价值所在[3][4]。", False), ("2 模型", True)):
+        d.add_paragraph().add_run(t).bold = bold
+    d.add_paragraph()._p.append(parse_xml(f'<m:oMath {nsdecls("m")}><m:sSub><m:e><m:r><m:t>EX</m:t></m:r></m:e><m:sub><m:r><m:t>jt</m:t></m:r></m:sub></m:sSub>'
+                                          f'<m:r><m:t>=</m:t></m:r><m:sSub><m:e><m:r><m:t>GDP</m:t></m:r></m:e><m:sub><m:r><m:t>jt</m:t></m:r></m:sub></m:sSub>'
+                                          f'<m:r><m:t>+</m:t></m:r><m:sSub><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>ijk</m:t></m:r></m:sub></m:sSub></m:oMath>'))
+    d.paragraphs[-1].add_run("\t（2-1）")
+    d.add_paragraph("其中，EX_jt 为出口额，GDP_jt 为经济规模，x_ijk 表示车辆 k 是否从 i 行驶到 j，log_file 不变。")
+
+
+d, rep, chk = fix(draft(b25, heads=False))
+T = texts(d)
+p = next(p for t, p in paras(d) if t.startswith("其中，EX"))
+its = lambda p: "".join(t.text or "" for r in p.iter(W("r")) if r.find(W("rPr") + "/" + W("i")) is not None for t in r.iter(W("t")))
+subs_ = ["".join(t.text or "" for t in r.iter(W("t"))) for r in p.iter(W("r")) if r.find(W("rPr") + "/" + W("vertAlign")) is not None]
+ok("正文里的 EX_jt、GDP_jt、x_ijk 跟公式一样排成下标、变量斜体；log_file 不动",
+   subs_ == ["jt", "jt", "ijk"] and its(p).startswith("EXjt") and has(d, "log_file"), (subs_, its(p), xf.para_text(p)))
+ok("“1．1 研究背景。”末尾有句号也认作二级标题，句号原样保留、提示；下一个标题的编号不会顺延",
+   "1.1研究背景。" in T and "1.2研究意义" in T and "句号" in rep, (T, rep[-600:]))
+
+
+def b26(d):                    # 金融稿：公式里 VaR_t 设成正体（缩写），正文照公式写 z_α
+    d.add_paragraph("本文用VaR度量市场风险[1][2][3][4]，计算见式（1）。")
+    d.add_paragraph()._p.append(parse_xml(f'<m:oMath {nsdecls("m")}><m:sSub><m:e><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>VaR</m:t></m:r></m:e><m:sub><m:r><m:t>t</m:t></m:r></m:sub></m:sSub>'
+                                          f'<m:r><m:t>=</m:t></m:r><m:sSub><m:e><m:r><m:t>z</m:t></m:r></m:e><m:sub><m:r><m:t>α</m:t></m:r></m:sub></m:sSub>'
+                                          f'<m:sSub><m:e><m:r><m:t>σ</m:t></m:r></m:e><m:sub><m:r><m:t>t</m:t></m:r></m:sub></m:sSub></m:oMath>'))
+    d.paragraphs[-1].add_run("\t（1）")
+    d.add_paragraph("式中 z_α 为所设分布的分位数，VaR越大风险越高。")
+
+
+d, rep, chk = fix(draft(b26))
+p = next(p for t, p in paras(d) if t.startswith("式中"))
+q = next(p for t, p in paras(d) if t.startswith("本文用VaR"))
+subs_ = ["".join(t.text or "" for t in r.iter(W("t"))) for r in p.iter(W("r")) if r.find(W("rPr") + "/" + W("vertAlign")) is not None]
+ok("公式里设成正体的 VaR_t 是缩写，正文里的 VaR 不改斜体；正文的 z_α 排成下标", subs_ == ["α"] and "VaR" not in its(p) + its(q) and "z" in its(p),
+   (subs_, its(p), its(q)))
+
+
+def b27(d):                    # 旅游问卷稿：表下居中的“N=426”、“***表示p<0.001。”；打成文字的公式和编号之间隔着全角空格
+    d.add_paragraph("样本情况见表1，检验结果见表2[1][2][3][4]。")
+    center(d.add_paragraph("表1 样本特征"))
+    tbl(d, (("项目", "人数"), ("男", "189"), ("女", "237")))
+    center(d.add_paragraph("N=426")).runs[0].font.size = Pt(10.5)
+    d.add_paragraph("由表1可见，女性略多。")
+    center(d.add_paragraph("表2 检验结果"))
+    tbl(d, (("路径", "系数"), ("景观→满意度", "0.284***")))
+    d.add_paragraph("***表示p<0.001。").runs[0].font.size = Pt(10.5)
+    d.add_paragraph("由表2可见，路径显著。信度按下式计算：")
+    center(d.add_paragraph("α = k/(k−1) × (1 − Σσi²/σT²)　　　　（1）"))
+    d.add_paragraph("其中，k为题项数。")
+
+
+d, rep, chk = fix(draft(b27))
+st = {t: nm(d, p.find(W("pPr") + "/" + W("pStyle")).get(W("val"))) for t, p in paras(d) if p.find(W("pPr") + "/" + W("pStyle")) is not None}
+mt = "".join(x.text or "" for x in d.element.body.iter(M("t")))
+ok("表格下面的“N=426”是表注；“***表示…”这样解释符号的表注自检不要求加“说明：”；公式后面的全角空格不进公式",
+   st.get("N=426") == st.get("***表示p<0.001。") == "表注" and "像是表注" not in chk and "　" not in mt and "σT" in mt, (st, chk[-500:], mt))
+
+
 print("十、再修一遍，结果不变")
 
 
@@ -1267,7 +1327,8 @@ for name, body, kw in (("编号和表注", b3, {}), ("文献", b5, {}), ("宽表
                        ("回归表和变量", b11, {"heads": False}), ("代码和并排图", b12, {"heads": False}), ("法学稿", b13, {"heads": False}), ("问卷财务稿", b14, {"heads": False}),
                        ("伪代码后的标题", b15, {"heads": False}), ("标题间隔", b17, {"heads": False}), ("封面校名和日期", b19, {}),
                        ("英语专业稿", b20, {"ack": "Acknowledgements"}), ("居中的文字公式", b21, {}), ("带等号但不是公式", b24, {}), ("没加粗的三级标题", b22, {"heads": False}),
-                       ("英语专业稿二", b23, {"heads": False, "refhead": "Works Cited", "appendix": app_en, "ack": "Acknowledgments"})):
+                       ("英语专业稿二", b23, {"heads": False, "refhead": "Works Cited", "appendix": app_en, "ack": "Acknowledgments"}),
+                       ("下标变量和带句号的标题", b25, {"heads": False}), ("正体的缩写和希腊字母下标", b26, {}), ("表下的样本量和符号注", b27, {})):
     d1, _, _ = fix(draft(body, **kw))
     one = os.path.join(TMP, "one.docx")
     d1.save(one)

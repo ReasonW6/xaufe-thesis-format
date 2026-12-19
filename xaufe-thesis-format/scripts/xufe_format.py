@@ -605,7 +605,7 @@ def text_equation_to_table(p, style_id):
         return None
     t = para_text(p)
     m = EQ_LABEL.search(t)
-    body_len = m.start() if m else len(t)
+    body_len = len(t[:m.start() if m else len(t)].rstrip())    # 公式和编号之间的空格（含全角空格“　”）不进公式
     segs = para_segments(p, body_len)
     if not norm("".join(x for x, _ in segs)):
         return None
@@ -3257,8 +3257,7 @@ def _formula_letters(blocks):
             if rPr is not None and rPr.find(qn("m:nor")) is not None and _is_on(r.find(W("rPr")), "i"):
                 for w in re.findall(r"(?<![A-Za-z])[a-z]{2}(?![A-Za-z])", "".join(t.text or "" for t in r.findall(qn("m:t")))):
                     out |= set(w)              # ax + b、下标 it：两个变量连着写
-            if rPr is not None and (rPr.find(qn("m:nor")) is not None and not _is_on(r.find(W("rPr")), "i") or any(
-                    x.get(qn("m:val")) == "p" for x in rPr.findall(qn("m:sty")))):
+            if _upright(r):
                 continue
             text = unicodedata.normalize("NFKC", "".join(t.text or "" for t in r.findall(qn("m:t"))))
             found = set(re.findall(r"(?<![A-Za-z])[A-Za-z](?![A-Za-z])", text))
@@ -3291,11 +3290,22 @@ def is_index(sub):
     return bool(re.fullmatch(_INDEX, sub)) and sub not in _SUB_WORDS
 
 
+def _upright(r):
+    """公式里设成正体的一段：m:sty p，或普通文本（m:nor）没设斜体。"""
+    rPr = r.find(qn("m:rPr"))
+    return rPr is not None and (rPr.find(qn("m:nor")) is not None and not _is_on(r.find(W("rPr")), "i") or any(
+        x.get(qn("m:val")) == "p" for x in rPr.findall(qn("m:sty"))))
+
+
 def _indexed_names(om):
-    """公式里带着下标 i、t、it、t−1 的多字母名称（计量论文的 Entre_it、lnGDP_it）：按个体、时期取值，是变量。"""
+    """公式里带着下标 i、t、it、t−1 的多字母名称（计量论文的 Entre_it、lnGDP_it）：按个体、时期取值，是变量。
+    作者在公式里把名称设成正体的（正体的 VaR_t）是缩写，不算。"""
     out = set()
     for s in (x for tag in ("m:sSub", "m:sSubSup") for x in om.iter(qn(tag))):
         e, sub = ("".join(t.text or "" for t in s.find(qn(k)).iter(qn("m:t"))).strip() for k in ("m:e", "m:sub"))
+        rs = list(s.find(qn("m:e")).iter(qn("m:r")))
+        if rs and all(_upright(r) for r in rs):
+            continue
         if re.fullmatch(r"[A-Za-z]{2,}", e) and re.search(r"[a-z]", sub) and is_index(sub):
             out.add(re.sub(r"^(?:ln|log|lg)(?=[A-Z])", "", e))
             out.add(e)
@@ -3591,12 +3601,18 @@ def _italic_in_para(p, letters, classes=(), after_eq=False, names=None):
     return found
 
 
-_SCRIPT = r"(?:\{[^{}]{1,12}\}|(?!(?:id|no|to|is|db)\b)[A-Za-z0-9+*]{1,2}(?![A-Za-z0-9])|(?:min|max|avg|mean|std|in|out|total|real|true|pred|rated|train|test|val|param|model)(?![A-Za-z0-9]))"
+_SCRIPT = r"(?:\{[^{}]{1,12}\}|(?!(?:id|no|to|is|db)\b)[A-Za-z0-9+*]{1,2}(?![A-Za-z0-9])|[ijklmnt]{3}(?![A-Za-z0-9])|[\u03b1-\u03c9](?![A-Za-z0-9\u03b1-\u03c9])|(?:min|max|avg|mean|std|in|out|total|real|true|pred|rated|train|test|val|param|model)(?![A-Za-z0-9]))"
 _PLAIN_SCRIPT = re.compile(rf"(?<![A-Za-z0-9_\\/.\-^])(?P<v>[A-Za-z\u03b1-\u03c9\u0391-\u03a9])(?P<s>(?:[_^]{_SCRIPT}){{1,2}})(?![_^(\[]|\.[A-Za-z])")
 
 
-def plain_scripts(paras, letters, rep):
-    """正文、表格里写成 x_t、h_{t-1}、R^d 的变量：换成真正的上下标（公式里用到的字母、希腊字母，或写了花括号的）。"""
+def plain_scripts(paras, letters, rep, names=()):
+    """正文、表格里写成 x_t、h_{t-1}、R^d 的变量：换成真正的上下标（公式里用到的字母、希腊字母，或写了花括号的）。
+    names：公式里带下标的多字母变量名（EX、GDP）：正文里写成“EX_jt”“lnGDP_jt”的同样换成上下标，名称用斜体（和公式里一致）。"""
+    rx = _PLAIN_SCRIPT
+    if names:
+        alts = "|".join(sorted(map(re.escape, names), key=len, reverse=True))
+        rx = re.compile(rf"(?<![A-Za-z0-9_\\/.\-^])(?:(?:ln|log|lg)(?=(?:{alts})[_^]))?(?P<v>{alts}|[A-Za-z\u03b1-\u03c9\u0391-\u03a9])"
+                        rf"(?P<s>(?:[_^]{_SCRIPT}){{1,2}})(?![_^(\[]|\.[A-Za-z])")
     n = 0
     for p in paras:
         for r in list(iter_runs(p)):
@@ -3606,12 +3622,12 @@ def plain_scripts(paras, letters, rep):
                 continue
             for t in r.findall(W("t")):
                 text, pos, parts = t.text or "", 0, []
-                for m in _PLAIN_SCRIPT.finditer(text):
+                for m in rx.finditer(text):
                     v = m.group("v")
-                    if not (v in letters or not v.isascii() or re.search(r"[{^]", m.group("s"))
+                    if not (v in letters or len(v) > 1 or not v.isascii() or re.search(r"[{^]", m.group("s"))
                             or re.fullmatch(_INDEX, m.group("s")[1:])):
                         continue
-                    parts += [(text[pos:m.start()], None, False), (v, None, True)]
+                    parts += [(text[pos:m.start("v")], None, False), (v, None, True)]
                     for mark, s in re.findall(rf"([_^])({_SCRIPT})", m.group("s")):
                         s = re.sub(r"(?<![A-Za-z0-9])-|(?<=[a-z])-(?=\d)", "−", s.strip("{}"))
                         s = re.sub(r"−(?=\d)", "−\u200d", s)              # 和别处的负号一样，不在后面断行
@@ -3656,7 +3672,8 @@ def plain_scripts(paras, letters, rep):
 def italic_variables(blocks, rep):
     plain_scripts([p for b in blocks if b.zone in ("body", "appendix") and (
         b.kind == "p" and b.role in ("body", "tbl_note") or b.kind == "tbl" and b.role != "eq_tbl" and not is_equation_table(b.el))
-        for p in ([b.el] if b.kind == "p" else b.el.iter(W("p")))], _formula_letters(blocks), rep)
+        for p in ([b.el] if b.kind == "p" else b.el.iter(W("p")))], _formula_letters(blocks), rep,
+        {x for b in blocks for om in (b.el.iter(qn("m:oMath")) if b.el is not None else ()) for x in _indexed_names(om)})
     letters, classes, done = _formula_letters(blocks), _class_prefixes(blocks), []
     every = sorted(variable_names(blocks), key=len, reverse=True)
     # GDP、FDI 这类说法在正文里照常用正体，只有明说是变量的（“FDI 的系数”“lnGDP”）和表格里单独占一格的才用斜体

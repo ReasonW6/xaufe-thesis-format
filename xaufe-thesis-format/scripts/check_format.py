@@ -1534,7 +1534,10 @@ def check(path, pdf=None, orig=None):
             elif (j := prev_solid(i)) is not None and items[j][0] == "tbl" and not formula_layout(items[j][1]) and not eq_layout(items[j][1]) \
                     and (f0 := next((d.rpr(el, r) for r in runs_of(el) if norm("".join(x.text or "" for x in r.findall(W + "t")))), None)) \
                     and f0["sz"] == 9:
-                c.bad(where, "像是表注，开头没有“说明：”或“资料来源：”（规范：若对整个表的说明，说明文字前用“说明”字样）")
+                if re.match(r"^(?:[*＊†‡]|[(（]?[Nn]\s*[=＝]\s*\d)", n):   # 解释表里符号（***）、样本量的注，不是对整个表的说明
+                    check_note(el, where)
+                else:
+                    c.bad(where, "像是表注，开头没有“说明：”或“资料来源：”（规范：若对整个表的说明，说明文字前用“说明”字样）")
             elif i + 1 < len(items) and len(n) <= 20 and not n.endswith("。") and next((x[0] for x in items[i + 1:] if x[0] == "tbl" or not blank(x[1])),
                                                                                       None) == "tbl" and d.ppr(el)["jc"] == "right":
                 c.counts["表单位"] += 1          # 表题缺失时，表格上方只剩单位行：表格那一条会报没有表题

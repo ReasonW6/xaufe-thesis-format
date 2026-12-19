@@ -820,6 +820,9 @@ def detect(doc, blocks, forced=None):
         if pj is not None and blocks[pj].role in ("tbl_caption", "tbl_unit") and NOTE_RE.match(n) and nj is not None and (
                 blocks[nj].kind == "tbl" or (k := next_content(nj)) is not None and blocks[k].kind == "tbl" and len(feats[nj].n) <= 20):
             return "tbl_note", "⚠ 表注在表上方（规范要求附注于表下）"
+        # 表格下面紧跟着的“N=426”：样本量，是表注（规范：表中需要说明的事项以表注附注于表下）
+        if pj is not None and blocks[pj].kind == "tbl" and blocks[pj].role == "tbl" and re.fullmatch(r"[(（]?[Nn]\s*[=＝]\s*\d[\d,，]*[)）]?[。.]?", n):
+            return "tbl_note", "表格下方的样本量"
         # 表格下面紧跟着的小号字短段落，是没写“说明：”的表注
         if pj is not None and blocks[pj].kind == "tbl" and blocks[pj].role == "tbl" and f.size is not None and f.size <= 9 and len(n) <= 200 \
                 and not f.img and not f.math:
@@ -846,6 +849,16 @@ def detect(doc, blocks, forced=None):
         lv, why = f.level, "标题样式/大纲级别"
         if lv is None or lv > 3:
             lv, why = (None, "") if lv else (_pattern_level(f, scheme, h1_count), "编号形式像标题")
+        # “1．1 研究背景。”：标题末尾多打了句号。不认作标题的话，后面的“1.2”会被重新编成“1.1”，编号就错了
+        m = re.match(r"^(\d{1,2})[\.．]\d{1,2}(?:[\.．]\d{1,2})?(?![\d%％])", n) if not lv and zone == "body" else None
+        if m and n[-1] in "。.．" and len(n) <= 31 and not re.search(r"[。；;，,：:！？!?]", n[:-1]) and int(m.group(1)) == h1_count \
+                and (f.heading_look or len(n) <= 20):
+            g = copy.copy(f)
+            g.n, g.text = n[:-1], f.text.rstrip()[:-1]
+            lv = _pattern_level(g, scheme, h1_count)
+            if lv in (2, 3):
+                return "h%d" % lv, "⚠ 标题末尾有句号：按标题排，句号原样保留，请确认要不要删掉"
+            lv = None
         if not lv and zone == "body" and scheme == "cn_sec" and len(n) <= 40 and n[-1] not in END_PUNCT \
                 and re.match(r"^[（(][%s]+[)）]" % CN_NUM, n):
             return "body", "第四级标题：规范用常规小四号宋体，按正文排"
@@ -1423,6 +1436,9 @@ def main():
     if os.path.abspath(a.output) == os.path.abspath(a.input):
         sys.exit("输出文件不能与输入相同，原文件需要保留")
 
+    dots = [norm(b.text)[:16] for b in blocks if b.why.startswith("⚠ 标题末尾有句号")]
+    if dots:
+        rep.warn(f"有 {len(dots)} 个标题末尾打了句号（如“{dots[0]}”），已按标题排、句号原样保留：标题末尾一般不加标点，请确认后在 Word 里删掉")
     xf.compute_zones(blocks)
     comments = prepare.comment_places(doc, blocks)
     blocks = add_declaration(restructure(doc, blocks, rep), rep)
