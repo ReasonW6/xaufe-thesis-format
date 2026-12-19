@@ -1113,6 +1113,22 @@ st2 = {t: nm(d2, p.find(W("pPr") + "/" + W("pStyle")).get(W("val"))) for t, p in
 ok("Markdown 表格下面的“***p<0.001，**p<0.01”按表注排，再修一遍不变；“**结论**：”照旧是正文",
    st.get("***p<0.001，**p<0.01") == st2.get("***p<0.001，**p<0.01") == "表注" and st.get("结论：系数为正。") == "论文正文", (st, st2))
 
+md = "---\n题目: 测试\n---\n# 摘要\n甲。\n关键词：甲\n# 绪论\n模型为：\n$$ \\mathbf{y} = \\mathbf{X} \\boldsymbol{\\beta} + \\boldsymbol{\\varepsilon} $$\n其中 $\\mathbf{X}$ 为设计矩阵。另有：\n$$ y = a x + b $$\n# 致谢\n感谢。\n"
+open(os.path.join(TMP, "v.md"), "w", encoding="utf-8").write(md)
+run("build_thesis.py", os.path.join(TMP, "v.md"), "-o", os.path.join(TMP, "v.docx"))
+got = "\n".join(cf.check(os.path.join(TMP, "v.docx")).issues)
+with zipfile.ZipFile(os.path.join(TMP, "v.docx")) as a, zipfile.ZipFile(os.path.join(TMP, "vb.docx"), "w") as b:
+    for n in a.namelist():
+        x = a.read(n)
+        if n == "word/document.xml":       # 学生选中第二个公式按了加粗：运算符也加粗
+            t = x.decode("utf8")
+            k = t.rfind("<m:oMath>")
+            t = t[:k] + t[k:t.index("</m:oMath>", k)].replace("<w:rPr>", "<w:rPr><w:b/>") + t[t.index("</m:oMath>", k):]
+            x = t.encode("utf8")
+        b.writestr(n, x)
+got2 = "\n".join(cf.check(os.path.join(TMP, "vb.docx")).issues)
+ok("向量、矩阵用 \\mathbf 写成粗体不算“公式加黑”；整个公式（运算符也）加粗的照报", "加粗" not in got and "整个加粗" in got2, (got[-400:], got2[-400:]))
+
 
 print("七之八、文学、英语、统计、会计案例稿")
 
@@ -1369,6 +1385,17 @@ ok("表格里的图片段落不用固定行距（否则图被裁成一条），�
    len(pp) == 1 and sp[0] is not None and sp[0].get(W("lineRule")) == "auto" and "裁切" not in chk, (len(pp), chk[-400:]))
 
 
+def b32(d):                    # 农经稿：只有“第一章 / 第一节”两级，没有“一、”；第三章写成“第3章”
+    for t, bold in (("第一章 绪论", True), ("第一节 研究背景", True), ("背景正文，说明研究的现实背景[1][2]。", False),
+                    ("第二章 文献综述", True), ("综述正文，梳理已有研究[3][4]。", False), ("第3章 模型设定", True), ("第一节 倾向得分匹配", True), ("模型正文。", False)):
+        d.add_paragraph().add_run(t).bold = bold
+
+
+d, rep, chk = fix(draft(b32, heads=False))
+T = texts(d)
+ok("只有“第一章 / 第一节”两级的稿子：“第一节”认作二级标题，编成 1.1、3.1", {"1绪论", "1.1研究背景", "2文献综述", "3模型设定", "3.1倾向得分匹配"} <= set(T), T)
+
+
 print("十、再修一遍，结果不变")
 
 
@@ -1403,7 +1430,7 @@ for name, body, kw in (("编号和表注", b3, {}), ("文献", b5, {}), ("宽表
                        ("伪代码后的标题", b15, {"heads": False}), ("标题间隔", b17, {"heads": False}), ("封面校名和日期", b19, {}),
                        ("英语专业稿", b20, {"ack": "Acknowledgements"}), ("居中的文字公式", b21, {}), ("带等号但不是公式", b24, {}), ("没加粗的三级标题", b22, {"heads": False}),
                        ("英语专业稿二", b23, {"heads": False, "refhead": "Works Cited", "appendix": app_en, "ack": "Acknowledgments"}),
-                       ("下标变量和带句号的标题", b25, {"heads": False}), ("正体的缩写和希腊字母下标", b26, {}), ("表下的样本量和符号注", b27, {}), ("手打的续表", b28, {}), ("表格里的图", b31, {})):
+                       ("下标变量和带句号的标题", b25, {"heads": False}), ("正体的缩写和希腊字母下标", b26, {}), ("表下的样本量和符号注", b27, {}), ("手打的续表", b28, {}), ("表格里的图", b31, {}), ("章节两级", b32, {"heads": False})):
     d1, _, _ = fix(draft(body, **kw))
     one = os.path.join(TMP, "one.docx")
     d1.save(one)

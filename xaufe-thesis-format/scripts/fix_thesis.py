@@ -556,7 +556,7 @@ def detect(doc, blocks, forced=None):
     sec = any(re.match(r"^第[%s\d]+节" % CN_NUM, f.n) and f.heading_look for f in short) or chap + sum(
         1 for f in feats if f.level == 1) >= 1 and any(f.level == 2 and not re.match(r"^[（(]?[%s]+[、)）]" % CN_NUM, f.n)
                                                        for f in short)
-    if arabic == 0 and sec and cn >= 1:
+    if arabic == 0 and sec and (cn >= 1 or chap >= 1):     # 只有“第一章 / 第一节”两级、没有“一、”的也是
         scheme = "cn_sec"
     elif arabic == 0 and chap >= 1 and cn >= 1:
         scheme = "cn_chap"

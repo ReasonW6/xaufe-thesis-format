@@ -741,7 +741,7 @@ def formula_faults(d):
     规范：“公式中的字体字号要与正文中的一致”；“圆周率π、自然底数e、矩阵转置T均应为正体”。"""
     fonts, ital, sizes, black = [], [], [], []
     for om in d.body.iter(q("m:oMath")):
-        heavy = []
+        heavy, ops = [], []
         whole = "".join(x.text or "" for x in om.iter(q("m:t")))
         para = next(a for a in om.iterancestors() if a.tag == W + "p")
         bad_font = size = False
@@ -753,6 +753,9 @@ def formula_faults(d):
             if wr is not None and wr.find(W + "sz") is not None and wr.find(W + "sz").get(W + "val") != "24":
                 size = True
             if not re.search(r"[A-Za-z0-9\u0370-\u03ff]", t) or rp is not None and rp.find(q("m:scr")) is not None:
+                if t.strip() and not re.search(r"[A-Za-z0-9\u0370-\u03ff]", t):    # 运算符没加粗、只有字母加粗的，是向量、矩阵的粗体（\mathbf），不是整个加黑
+                    b = wr.find(W + "b") if wr is not None else None
+                    ops.append(b is not None and b.get(W + "val") not in ("0", "false") or sty is not None and (sty.get(q("m:val")) or "") in ("b", "bi"))
                 continue
             if not plain or d.rpr(para, r)["latin"] != TNR:     # 不是“普通文本”的，Word 一律用数学字体排
                 bad_font = True
@@ -780,7 +783,7 @@ def formula_faults(d):
             fonts.append(whole)
         if size:
             sizes.append(whole)
-        if len(heavy) >= 3 and all(heavy):
+        if len(heavy) >= 3 and all(heavy) and all(ops):
             black.append(whole)
     return fonts, ital, sizes, black
 
