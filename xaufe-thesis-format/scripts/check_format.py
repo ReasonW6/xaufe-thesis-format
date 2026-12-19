@@ -374,6 +374,12 @@ def eq_layout(tbl):
     return any(tbl.find(".//" + x) is not None for x in (q("m:oMath"), W + "object", W + "pict", W + "drawing"))
 
 
+def is_eq_table(tbl):
+    """是不是排公式用的表格（本工具排的带标记，别人排的看内容）。"""
+    cap = tbl.find(W + "tblPr/" + W + "tblCaption")
+    return cap is not None and cap.get(W + "val") == "XufeEquation" or formula_layout(tbl) or eq_layout(tbl)
+
+
 def formula_layout(tbl):
     """排公式用的表格（不是数据表）：不超过 3 行，每格要么只有公式，要么只有编号（n），要么空着。"""
     rows = tbl.findall(W + "tr")
@@ -605,7 +611,7 @@ def check_note_word(c, items, i, n, where):
     while j >= 0 and (items[j][0] == "p" and (not norm(items[j][2]) or re.match(
             r"^(附注|注[:：\d]|资料来源|数据来源|说明[:：])", norm(items[j][2])))):
         j -= 1
-    if j >= 0 and items[j][0] == "tbl":
+    if j >= 0 and items[j][0] == "tbl" and not is_eq_table(items[j][1]):      # 公式下面的“注：”是正文
         c.bad(where, "表注里出现了“注”“附注”字样：规范要求表注不出现“附注”或“注”字样，对整个表的说明前用“说明”")
 
 
@@ -1154,7 +1160,7 @@ def check(path, pdf=None, orig=None):
                 and (d.ppr(items[j][1])["jc"] != "center" or not items[j][2].strip()) and (
                     re.match(r"^(附注|注[:：\d]|资料来源|数据来源|说明[:：]|[*＊])", norm(items[j][2])) or (d.style_name(d.pstyle(items[j][1])) or "") in ("表注", "xufe note")):
             j = prev_solid(j)
-        return j is not None and (items[j][0] == "tbl" or has_pic(items[j][1]) or bool(re.match(r"^(附录.{1,3})?续?图\s*\d", items[j][2].strip())))
+        return j is not None and (items[j][0] == "tbl" and not is_eq_table(items[j][1]) or has_pic(items[j][1]) or bool(re.match(r"^(附录.{1,3})?续?图\s*\d", items[j][2].strip())))
 
     def blanks_before(i):
         """第 i 段上方的空行数；段前、段后间距够一行的也算一行。"""
@@ -1183,8 +1189,7 @@ def check(path, pdf=None, orig=None):
         n = norm(t)
         where = f"[{z}]“{n[:14]}”"
         if kind == "tbl":
-            cap = el.find(W + "tblPr/" + W + "tblCaption")
-            if cap is not None and cap.get(W + "val") == "XufeEquation" or formula_layout(el) or eq_layout(el):
+            if is_eq_table(el):
                 c.counts["公式"] += len(el.findall(W + "tr"))
                 if el.find(".//" + q("m:oMath")) is None and el.find(".//" + W + "object") is None:
                     pic_eq.append("".join(x.text or "" for x in el.findall(W + "tr")[0].findall(W + "tc")[-1].iter(W + "t")).strip())

@@ -769,8 +769,12 @@ def detect(doc, blocks, forced=None):
         if not f.img and xf.EQ_NUM.match(f.text.strip()):
             return "equation", "行末带编号的公式"
         # 单独居中的一行“应收账款周转率 = 营业收入 ÷ 应收账款平均余额”：没写编号的文字公式（规范：公式另起一行居中）。
-        # 当正文排会改成首行缩进、两端对齐；按公式排，编号栏留空，报告提示补编号
-        if not f.img and not f.math and f.center and not f.level and zone in ("body", "appendix") and len(n) <= 80 \
+        # 当正文排会改成首行缩进、两端对齐；按公式排，编号栏留空，报告提示补编号。
+        # 等号右边只是一个数的（“K=3”“学习率=0.01”）是参数；紧挨着图、表的是子图题“（a）K=3”、表注“N=312”，都不算
+        param = re.fullmatch(r"[^=＝]+[=＝][-−]?\d[\d.,]*(?:[%％‰]|[一-鿿]{1,2})?[)）]?", n)
+        beside = any(blocks[j].kind == "tbl" and not xf.is_equation_table(blocks[j].el) or blocks[j].role in ("figure", "fig_caption", "tbl_caption")
+                     for j in (pj, nj) if j is not None)
+        if not f.img and not f.math and f.center and not f.level and zone in ("body", "appendix") and len(n) <= 80 and not param and not beside \
                 and re.search(r"[^\s=＝]\s*[=＝]\s*[^\s=＝]", f.text) and n[-1] not in END_PUNCT + "：:，," \
                 and not xf.CAPTION_RE.match(f.text) and not re.search(r"[。；;！？，：]", n):
             return "equation", "⚠ 单独居中、带等号的一行：按没写编号的文字公式排"

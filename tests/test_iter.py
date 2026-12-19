@@ -1130,6 +1130,30 @@ eqs = [p for t, p in paras(d) if p.find(".//" + M("oMath")) is not None]
 ok("单独居中带等号的一行按公式排（居中），提示补编号；带逗号的说明句不当公式",
    len(eqs) == 1 and "营业收入" in "".join(x.text or "" for x in eqs[0].iter(M("t"))) and "没有编号" in rep
    and has(d, "注：以下均取平均值，结果=近似值"), rep[-600:])
+ok("自检不把公式下面的“注：”当表注", "注：以下均取" not in chk, chk[-600:])
+
+
+def b24(d):                    # 单独居中、带等号，但不是公式：子图题、表题下的样本量、表注、参数
+    d.add_paragraph("不同取值的结果见图1，样本情况见表1[1][2][3][4]。")
+    for t in ("（a）K=3", "(b) λ = α/2"):
+        center(d.add_paragraph()).add_run().add_picture(png(200, 100))
+        center(d.add_paragraph(t))
+    center(d.add_paragraph("图1 聚类结果"))
+    d.add_paragraph("由图1可见，K=3 时更好。")
+    center(d.add_paragraph("表1 样本情况"))
+    center(d.add_paragraph("（N=312）"))
+    tbl(d)
+    center(d.add_paragraph("总分=各项得分之和"))
+    d.add_paragraph("由表1可见，样本充足，参数取值如下。")
+    center(d.add_paragraph("学习率=0.01"))
+    d.add_paragraph("毛利率按下式计算。")
+    center(d.add_paragraph("毛利率 = 毛利 ÷ 营业收入"))
+    d.add_paragraph("计算结果见下文。")
+
+
+d, rep, chk = fix(draft(b24))
+ok("子图题“（a）K=3”、表题下的“（N=312）”、表注、参数取值不当公式", sum(p.find(".//" + M("oMath")) is not None for _, p in paras(d)) == 1
+   and {"（a）K=3", "（N=312）", "学习率=0.01"} <= set(texts(d)), texts(d))
 
 
 def b22(d):                    # “一、/（一）/1.”编号，三级标题“1.”没加粗
@@ -1218,7 +1242,7 @@ def first_diff(x, y):
 for name, body, kw in (("编号和表注", b3, {}), ("文献", b5, {}), ("宽表和图", b6, {}), ("段落", b7, {}), ("附录", b1, {"appendix": app}), ("理工科", b8, {}), ("Word 编号", b10, {}),
                        ("回归表和变量", b11, {"heads": False}), ("代码和并排图", b12, {"heads": False}), ("法学稿", b13, {"heads": False}), ("问卷财务稿", b14, {"heads": False}),
                        ("伪代码后的标题", b15, {"heads": False}), ("标题间隔", b17, {"heads": False}), ("封面校名和日期", b19, {}),
-                       ("英语专业稿", b20, {"ack": "Acknowledgements"}), ("居中的文字公式", b21, {}), ("没加粗的三级标题", b22, {"heads": False}),
+                       ("英语专业稿", b20, {"ack": "Acknowledgements"}), ("居中的文字公式", b21, {}), ("带等号但不是公式", b24, {}), ("没加粗的三级标题", b22, {"heads": False}),
                        ("英语专业稿二", b23, {"heads": False, "refhead": "Works Cited", "appendix": app_en, "ack": "Acknowledgments"})):
     d1, _, _ = fix(draft(body, **kw))
     one = os.path.join(TMP, "one.docx")
