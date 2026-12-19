@@ -1343,6 +1343,32 @@ for title, want in (("基于Spring Boot的高校实验室预约管理系统设�
     ok(f"题目字数：英文词算一个字（{title[:8]}…）", ("论文题目" in chk and "个汉字" in chk) == want == ("规范建议不超过 24 个汉字" in rep), (chk[:400], rep[-600:]))
 
 
+def b30(d):                    # 人资稿：从 PDF 复制的段落，每行一个回车
+    for ln in ("新生代员工一般指1990年以后出生的员工，他们成长于互联网时代，", "追求个性和自我实现[1][2]。据统计，物流行业新生代员工的年离职率", "超过30%，给企业带来了较高的成本[3][4]。"):
+        d.add_paragraph(ln)
+    d.add_paragraph("本文主要采用以下方法：")
+    d.add_paragraph("1.文献研究法")
+
+
+d, rep, chk = fix(draft(b30))
+ok("从 PDF 复制、句子中间断开的段落只提示，不接、不丢字", "有 2 段正文在句子中间断开" in rep and has(d, "他们成长于互联网时代，") and has(d, "超过30%"), rep[-700:])
+
+
+def b31(d):                    # 人资稿：图片放在 1×1 表格里居中，图题写在表格下面
+    d.add_paragraph("组织架构见图1[1][2][3][4]。")
+    t = d.add_table(1, 1)
+    t.cell(0, 0).paragraphs[0].add_run().add_picture(png(300, 150), width=Cm(12))
+    center(d.add_paragraph("图1 组织架构"))
+    d.add_paragraph("由图1可知，公司实行直线职能制。")
+
+
+d, rep, chk = fix(draft(b31))
+pp = [p for t in d.tables for p in t._tbl.iter(W("p")) if p.find(".//" + W("drawing")) is not None]
+sp = [p.find(W("pPr") + "/" + W("spacing")) for p in pp]
+ok("表格里的图片段落不用固定行距（否则图被裁成一条），自检也查这一点",
+   len(pp) == 1 and sp[0] is not None and sp[0].get(W("lineRule")) == "auto" and "裁切" not in chk, (len(pp), chk[-400:]))
+
+
 print("十、再修一遍，结果不变")
 
 
@@ -1377,7 +1403,7 @@ for name, body, kw in (("编号和表注", b3, {}), ("文献", b5, {}), ("宽表
                        ("伪代码后的标题", b15, {"heads": False}), ("标题间隔", b17, {"heads": False}), ("封面校名和日期", b19, {}),
                        ("英语专业稿", b20, {"ack": "Acknowledgements"}), ("居中的文字公式", b21, {}), ("带等号但不是公式", b24, {}), ("没加粗的三级标题", b22, {"heads": False}),
                        ("英语专业稿二", b23, {"heads": False, "refhead": "Works Cited", "appendix": app_en, "ack": "Acknowledgments"}),
-                       ("下标变量和带句号的标题", b25, {"heads": False}), ("正体的缩写和希腊字母下标", b26, {}), ("表下的样本量和符号注", b27, {}), ("手打的续表", b28, {})):
+                       ("下标变量和带句号的标题", b25, {"heads": False}), ("正体的缩写和希腊字母下标", b26, {}), ("表下的样本量和符号注", b27, {}), ("手打的续表", b28, {}), ("表格里的图", b31, {})):
     d1, _, _ = fix(draft(body, **kw))
     one = os.path.join(TMP, "one.docx")
     d1.save(one)

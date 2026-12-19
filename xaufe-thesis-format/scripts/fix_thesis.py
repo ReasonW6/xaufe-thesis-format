@@ -1442,6 +1442,13 @@ def main():
     if dots:
         rep.warn(f"有 {len(dots)} 个标题末尾打了句号（如“{dots[0]}”），已按标题排、句号原样保留：标题末尾一般不加标点，请确认后在 Word 里删掉")
     xf.compute_zones(blocks)
+    # 从 PDF、知网复制的正文：每行一个回车，句子从中间断开，排版后每一行都首行缩进。接成一段会动原文的分段，只提示
+    cut = [b for b, nb in zip(blocks, blocks[1:]) if b.kind == nb.kind == "p" and b.role == nb.role == "body" and b.zone == "body"
+           and len(norm(b.text)) >= 15 and re.search(r"[一-鿿A-Za-z0-9，、]$", norm(b.text))
+           and not re.match(r"^(?:[（(]?[\d一二三四五六七八九十]+[)）.、．]|[①-⑳]|[-•·])", norm(nb.text))]
+    if cut:
+        rep.warn(f"有 {len(cut)} 段正文在句子中间断开、下一段接着写（如“…{norm(cut[0].text)[-12:]}”），"
+                 "像是从 PDF 复制时每行带了一个回车：排版后每行都会首行缩进，请在 Word 里把它们接成一段")
     comments = prepare.comment_places(doc, blocks)
     blocks = add_declaration(restructure(doc, blocks, rep), rep)
     blocks = prepare.unwrap_textboxes(doc, blocks, rep)

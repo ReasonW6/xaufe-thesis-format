@@ -3930,6 +3930,8 @@ def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
         return
     if (tbl.find(".//" + W("drawing")) is not None or tbl.find(".//" + W("pict")) is not None) and not _data_table_with_pictures(tbl):
         rep.warn("有表格里含图片（可能是排版用的表格），未改成三线表，请人工确认")
+        for p in (p for tc in tbl.iter(W("tc")) for p in tc.findall(W("p")) if has_image(p)):
+            set_ppr(p, "spacing", line="240", lineRule="auto")   # 全文固定值 20 磅会把格子里的图裁成一条
         return
     fit_table_width(tbl, rep)
     ps = [p for tc in tbl.iter(W("tc")) for p in tc.findall(W("p"))]

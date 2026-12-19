@@ -1195,6 +1195,8 @@ def check(path, pdf=None, orig=None):
         n = norm(t)
         where = f"[{z}]“{n[:14]}”"
         if kind == "tbl":
+            if any(has_pic(p) and d.ppr(p)["spacing"].get("lineRule") == "exact" for p in el.iter(W + "p")):
+                c.bad(where, "表格里的图片段落是固定行距，图片会被裁切")
             if is_eq_table(el):
                 c.counts["公式"] += len(el.findall(W + "tr"))
                 if el.find(".//" + q("m:oMath")) is None and el.find(".//" + W + "object") is None:
