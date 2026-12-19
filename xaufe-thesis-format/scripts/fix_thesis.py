@@ -829,9 +829,10 @@ def detect(doc, blocks, forced=None):
                 or len(n) <= 40 and not re.search(r"[图表]\d|下文|本文|采用|可见|可以看出|结果", n)):       # 表格下面的正文“标准误的计算采用……”不算
             return "tbl_note", "表注的续行"
         if zone == "appendix":
-            if pj is not None and blocks[pj].role == "appendix_heading" and blocks[pj].why != "SPLIT_APPX" and (short_line(f, 30) or (
+            # 标题里带年份的（“H公司2024年存货分类”）也是标题，整行只是日期的才不算
+            if pj is not None and blocks[pj].role == "appendix_heading" and blocks[pj].why != "SPLIT_APPX" and (f.style == "附录题目" or short_line(f, 30) or (
                     len(n) <= 30 and n[-1] not in END_PUNCT and re.search(r"[一-鿿]{2}", n) and nj is not None
-                    and not DATE_LIKE.search(n) and not re.match(r"^(?:[（(]?[%s\d]+[)）、\.．]|[①-⑳])" % CN_NUM, n))):
+                    and not date_line(n) and not re.match(r"^(?:[（(]?[%s\d]+[)）、\.．]|[①-⑳])" % CN_NUM, n))):
                 return "appendix_title", "“附录”下一行的短标题"
             if f.style == "附录小标题" or short_line(f, 40) and (f.level or (f.heading_look and re.match(r"^[A-Z\d一二三四五六七八九十]+[\.．、]", n))):
                 return "app_sub", "附录内的小标题"

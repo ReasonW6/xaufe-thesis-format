@@ -1169,6 +1169,23 @@ ok("Works Cited、Appendix A 认作参考文献、附录：标题换成“参考
    and sum(1 for t in T if t.startswith("[")) == 4, T)
 ok("自检不把换掉的 Chapter One、Works Cited、Appendix A 当成丢了字", "内容缺失" not in chk, chk[-600:])
 
+
+
+def app_year(d):               # 附录标题里带年份；另一个附录写在一行“附录B 2024年存货分类”
+    d.add_paragraph("附录1")
+    d.add_paragraph("2024年客户满意度调查问卷")
+    d.add_paragraph("问卷正文，请根据实际情况作答。")
+    d.add_paragraph().add_run("附录B H公司2024年存货分类").bold = True
+    d.add_paragraph("存货分类的说明文字。")
+
+
+d, rep, chk = fix(draft(lambda d: d.add_paragraph("正文[1][2][3][4]。"), appendix=app_year))
+sty = lambda d, s: [nm(d, p.find(W("pPr") + "/" + W("pStyle")).get(W("val"))) for t, p in paras(d) if t == s]
+nm = lambda d, s: next(x.name for x in d.styles if x.style_id == s)
+d2, _, _ = fix(os.path.join(TMP, "b.docx"))
+ok("附录标题带年份也认作附录标题，再修一遍还是", sty(d, "2024年客户满意度调查问卷") == sty(d2, "2024年客户满意度调查问卷") == ["附录题目"]
+   and sty(d, "H公司2024年存货分类") == sty(d2, "H公司2024年存货分类") == ["附录题目"], (sty(d, "2024年客户满意度调查问卷"), sty(d2, "H公司2024年存货分类")))
+
 print("十、再修一遍，结果不变")
 
 
