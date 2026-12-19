@@ -576,8 +576,9 @@ def content_notes(c, d, items, zones):
     at = next((j for j, (k, n) in enumerate(zh) if n == "摘要"), None)
     if at is not None:
         title = "".join(n for _, n in zh[:at] if not n.startswith("——"))
-        if 24 < len(title) <= 80:
-            c.notes.append(f"论文题目 {len(title)} 字（规范：一般不超过 24 个汉字）")
+        size_t = len(re.sub(r"[A-Za-z0-9.+#-]+", "x", title))   # 题目里的英文词、数字（Spring Boot、5G）和 Word 的字数一样，一个词算一个
+        if 24 < size_t <= 80:
+            c.notes.append(f"论文题目 {size_t} 字（规范：一般不超过 24 个汉字）")
         cover = norm("".join(t if kind == "p" else "".join(x.text or "" for x in el.iter(W + "t"))
                              for (kind, el, t), x in zip(items, zones) if x in ("front", "cover")))
         bare = lambda s: re.sub(r"[“”\"'《》：:，,、\-—–()（）\u200d]", "", s)

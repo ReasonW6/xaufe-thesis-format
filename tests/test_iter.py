@@ -1335,6 +1335,14 @@ ok("摘要页从封面补题目时，写在一行的副标题另起一行，再�
    "论文题目" in sty2(d, "审计风险的识别与应对研究") and "论文副标题" in sty2(d, "——以T会计师事务所为例") and texts(d) == texts(d2), texts(d)[20:30])
 
 
+for title, want in (("基于Spring Boot的高校实验室预约管理系统设计与实现", False), ("高校实验室开放共享背景下预约管理信息系统的分析设计与实现", True)):
+    d0 = draft(sub_on_cover)
+    d0.paragraphs[0].text = "论文题目：" + title
+    next(p for p in d0.paragraphs if p.text == "客户流失预警研究").text = title
+    d, rep, chk = fix(d0)
+    ok(f"题目字数：英文词算一个字（{title[:8]}…）", ("论文题目" in chk and "个汉字" in chk) == want == ("规范建议不超过 24 个汉字" in rep), (chk[:400], rep[-600:]))
+
+
 print("十、再修一遍，结果不变")
 
 

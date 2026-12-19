@@ -4727,8 +4727,9 @@ def content_checks(doc, blocks, rep):
     if "en_abs_heading" in present and "en_keywords" not in present:
         rep.warn("没有识别到英文关键词行（应以“Key Words:”开头）")
     for b in blocks:
-        if b.role == "zh_title" and len(norm(b.text)) > 24:
-            rep.warn(f"论文题目 {len(norm(b.text))} 字，规范建议不超过 24 个汉字")
+        size_t = len(re.sub(r"[A-Za-z0-9.+#-]+", "x", norm(b.text)))   # 英文词、数字（Spring Boot、5G）一个词算一个字，和 Word 的字数一样
+        if b.role == "zh_title" and size_t > 24:
+            rep.warn(f"论文题目 {size_t} 字，规范建议不超过 24 个汉字")
     strip = lambda s: re.sub(r"[“”\"'《》：:，,、\-—–()（）\u200d]", "", norm(s))
     if any(b.zone == "cover" and re.search(r"\d{4}年\d{1,2}月[\s　]+日", "".join(t.text or "" for t in b.el.iter(W("t")))) for b in blocks):
         rep.warn("封面的完成日期只写到了月，“日”前面按学校模板留了空，请补上是哪一天")
