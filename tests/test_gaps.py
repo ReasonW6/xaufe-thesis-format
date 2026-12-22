@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""封面无标签题目、公式手打编号、正文字体代码、表格列宽、变量斜体、公式字体、符号字体、图表空行：逐项造稿子 → fix_thesis → 断言结果和自检。
+"""封面无标签题目、公式手打编号、正文字体代码、表格列宽、变量斜体、公式字体、符号字体、图表空行、大片空白、最后修改者：逐项造稿子 → fix_thesis → 断言结果和自检。
 用法：python test_gaps.py [脚本目录]（默认用仓库里的 scripts）"""
 import copy, os, re, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -240,6 +240,41 @@ ok("本来合适的窄表不动", sum(grid(ts[3])) == 6000 or [int(x.get(W("w"))
 ok("由 Word 自动定宽的表不动", all(x.get(W("type")) == "auto" for x in ts[4].iter(W("tcW"))))
 ok("修正后自检不再报列宽", "列宽分得不合适" not in chk, chk[-500:])
 
+RULES = ["按月签约，使用光纤，在网不超过13个月", "按月签约，不使用光纤，在网不超过3个月", "按月签约，使用光纤，在网超过13个月",
+         "按月签约，不使用光纤，在网超过3个月", "长期合约，月消费额高于93.67美元，在网不超过70个月", "长期合约，月消费额不高于93.67美元，未开通在线安全服务",
+         "长期合约，月消费额高于93.67美元，在网超过70个月", "长期合约，月消费额不高于93.67美元，已开通或不适用在线安全服务"]
+
+
+def word_table(d, name, rows):
+    d.add_paragraph(f"结果见{name[:2]}。")
+    d.add_paragraph(name)
+    t = d.add_table(len(rows), len(rows[0]))
+    for r, row in zip(t.rows, rows):
+        for c, x in zip(r.cells, row):
+            c.text = x
+    d.add_paragraph(f"从{name[:2]}可见结果。")
+
+
+def long_text(d):
+    word_table(d, "表1 规则", [["序号", "规则", "训练集人数/人", "训练集流失率/%", "测试集人数/人", "测试集流失率/%"]]
+               + [[f"R{i}", x, "762", "71.00", "197", "67.01"] for i, x in enumerate(RULES, 1)])
+    word_table(d, "表2 功能", [["编号", "功能说明", "结果"]] + [[str(i), "系统按照客户的流失概率和消费额计算风险价值，再把任务派给还有名额的客户经理。" * 3, "通过"] for i in range(1, 10)])
+    word_table(d, "表3 指标", [["模型", "准确率/%"]] + [[f"M{i}", "80.1"] for i in range(1, 10)])
+
+
+def whole(t):
+    """整表不跨页：除最后一行外，每行都和下一行同页。"""
+    return all(p.find(W("pPr") + "/" + W("keepNext")) is not None for tr in t.findall(W("tr"))[:-1] for p in tr.iter(W("p")))
+
+
+d, rep, chk = fix(draft(body=long_text))
+t1, t2, t3 = [t for t in d.element.body.iter(W("tbl")) if "规则" in "".join(x.text or "" for x in t.iter(W("t")))
+              or "功能说明" in "".join(x.text or "" for x in t.iter(W("t"))) or "准确率" in "".join(x.text or "" for x in t.iter(W("t")))][:3]
+rows, ws = xf.table_grid(t1)
+tall = [max(sum(xf.wrapped_lines(x, ws[at] - xf.CELL_MARGIN) for x in xf._cell_lines(tc)) for at, _, tc in r) for r in rows]
+ok("表头一行放得下会把长文字列挤窄时，表头改成折行，每行不超过两行字", max(tall) <= 2 and sum(ws) <= xf.TEXT_WIDTH + 5, (ws, tall))
+ok("短表整表不跨页；行数不多但折行多、快占满一页的表允许跨页", whole(t1) and whole(t3) and not whole(t2), [whole(t) for t in (t1, t2, t3)])
+
 print("五、变量斜体")
 YES = ["共有【K】个类别，第【k】类占比", "前【K】个特征", "样本【x】的输出", "取【n】=300 时", "【C】＝10", "给出【p】值和【t】检验的结果", "【F】统计量显著",
        "设【N】、【K】均为整数"]
@@ -342,6 +377,57 @@ for name, body in (("公式", eqs), ("代码", code), ("表格", tables), ("变�
     ok(name + "：公式的正斜体不变", slanted(d1) == slanted(d2), [x for x in zip(slanted(d1), slanted(d2)) if x[0] != x[1]][:5])
     ok(name, [x for x in a if x.strip()] == [x for x in b if x.strip()] and "斜体" not in rep2 and "列宽按内容" not in rep2
        and "挤" not in rep2 and "公式的字母" not in rep2, rep2[-900:])
+
+print("八、PDF 里的大片空白、文档属性里的最后修改者")
+import check_format as cf, word_tools as wt
+try:
+    import pymupdf as fitz
+except ImportError:
+    try:
+        import fitz
+    except ImportError:
+        fitz = None
+if fitz:
+    doc = fitz.open()
+    for ys, pic, foot in (((90, 200, 350, 500, 740), None, False), ((90, 120), None, False), ((90, 120), None, True), ((90,), (110, 700), False)):
+        pg = doc.new_page(width=595, height=842)
+        for y in ys:
+            pg.insert_text((90, y), "text")
+        if pic:
+            pg.draw_rect(fitz.Rect(90, pic[0], 500, pic[1]))
+        if foot:
+            pg.insert_text((90, 755), "note")
+        pg.insert_text((290, 785), "1")
+    pdf = os.path.join(TMP, "gap.pdf")
+    doc.save(pdf)
+    doc.close()
+
+    def judged():
+        return [g >= 0.45 for g in cf.page_gaps(pdf)]
+    ok("大片空白：排满的页、有大图的页不报，空了大半的报，页底有脚注也报", judged() == [False, True, True, False], cf.page_gaps(pdf))
+    try:
+        import pypdfium2  # noqa: F401
+        kept = {k: sys.modules.get(k) for k in ("pymupdf", "fitz")}
+        sys.modules["pymupdf"] = sys.modules["fitz"] = None       # 装作没有 PyMuPDF
+        ok("只有 pypdfium2 时结果一样", judged() == [False, True, True, False], cf.page_gaps(pdf))
+        for k, v in kept.items():
+            sys.modules.pop(k) if v is None else sys.modules.__setitem__(k, v)
+    except ImportError:
+        pass
+one = os.path.join(TMP, "who.docx")
+for name in ("", "张三 & 李四"):
+    d = Document()
+    d.add_paragraph("正文")
+    d.core_properties.author, d.core_properties.last_modified_by = "原作者", name
+    d.save(one)
+    before = wt._last_editor(one)
+    d = Document(one)
+    d.core_properties.last_modified_by = "本机账户"
+    d.save(one)
+    wt._last_editor(one, before)
+    d = Document(one)
+    ok(f"最后修改者还原成存盘前的“{name}”，作者和正文不动", (d.core_properties.last_modified_by, d.core_properties.author, d.paragraphs[0].text) == (name, "原作者", "正文"),
+       d.core_properties.last_modified_by)
 
 import shutil
 shutil.rmtree(TMP, ignore_errors=True)

@@ -352,6 +352,41 @@ def pdf_pages(pdf):
     return out
 
 
+def page_gaps(pdf):
+    """每页版心里最大的一段空白占版心高度的比例。图片、线条、文字都算有内容；底部有脚注时，量的是正文到脚注之间。"""
+    def widest(h, spans):
+        top, bottom = h * 72 / 842, h * 770 / 842
+        at, gap = top, 0
+        for y0, y1 in sorted(spans):
+            if y1 - y0 > h * 0.95 or y0 >= bottom:      # 整页的底色、页码
+                continue
+            gap, at = max(gap, min(y0, bottom) - at), max(at, y1)
+        return max(gap, bottom - at) / (bottom - top)
+    try:
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+        return [widest(pg.rect.height, [(b[1], b[3]) for b in pg.get_text("blocks") if b[4].strip()]
+                       + [(b[1], b[3]) for kind, b in pg.get_bboxlog() if "text" not in kind]) for pg in fitz.open(pdf)]
+    except ImportError:
+        pass
+    try:
+        import pypdfium2
+    except ImportError:
+        return []
+    out = []
+    for pg in pypdfium2.PdfDocument(pdf):
+        h, tp = pg.get_height(), pg.get_textpage()
+        spans = [(h - t, h - b) for l, b, r, t in (tp.get_rect(i) for i in range(tp.count_rects()))]
+        for x in pg.get_objects(max_depth=1):
+            if x.type != 1:                              # 1 是文字，上面量过了
+                l, b, r, t = (x.get_bounds if hasattr(x, "get_bounds") else x.get_pos)()
+                spans.append((h - t, h - b))
+        out.append(widest(h, spans))
+    return out
+
+
 def blank(p):
     if not norm(text_of(p)) and p.find(".//" + W + "txbxContent") is not None and not has_pic(p):
         return True
@@ -2147,6 +2182,7 @@ def check(path, pdf=None, orig=None):
             else:
                 c.counts[f"起始页_{z}"] = found + 1
                 prev_page = found
+        opens = {c.counts[f"起始页_{z}"] - 1 for z in starts if f"起始页_{z}" in c.counts}     # 按规定另起一页的页，前一页留白是正常的
         chaps = [norm(t) for (kind, el, t), z in zip(items, zones) if z == "body" and kind == "p" and norm(t) and d.ppr(el)["outline"] == 0]
         inner = []
         for h in chaps:
@@ -2156,6 +2192,7 @@ def check(path, pdf=None, orig=None):
                 at = next((a for a in range(len(rows)) if "".join(rows[a:a + 2]).startswith(h) and len("".join(rows[a:a + 1])) <= len(h) + 2), None)
                 if at is not None:
                     inner += [h] if at else []
+                    opens |= set() if at else {k}
                     break
         if inner:
             c.notes.append(f"一级标题“{inner[0][:14]}”等 {len(inner)} 章没有另起一页（规范没有写，通行做法是每章另起一页）")
@@ -2183,6 +2220,23 @@ def check(path, pdf=None, orig=None):
                         out.append((b[1], b[3], tx))
                 rows_of[k] = out
             return rows_of[k]
+        # 目录最后一页只剩一两行；正文里有大片空白（后面的图、表放不下，整个挪到了下一页）
+        t0 = c.counts.get("起始页_toc")
+        tail = [r for r in ([x for x in page_rows(k) if not re.fullmatch(r"\d{1,2}|[IVXivx]+", x[2])] for k in range(t0 - 1, first_body - 1)) if r] if t0 else []
+        if len(tail) > 1 and len(tail[-1]) <= 2:
+            c.notes.append(f"目录最后一页只有 {len(tail[-1])} 行：不违反规范，介意的话把目录里折成两行的标题改短，或少设几个三级标题，再运行 word_tools.py refresh")
+        hollow = []
+        for k, gap in enumerate(page_gaps(pdf)[:-1]):
+            if gap < 0.45 or k < first_body - 1 or k + 1 in opens or not page_rows(k):
+                continue
+            nxt = page_rows(k + 1)
+            if nxt and re.match(r"附录\d", nxt[0][2]):
+                continue
+            moved = next((m.group(0) for m in (re.match(r"(?:附录\d+)?[图表]\d+", x[2]) for x in nxt) if m), None)
+            hollow.append(f"第 {k + 1} 页空了约 {gap:.0%}" + (f"（{moved}在下一页）" if moved else ""))
+        if hollow:
+            c.notes.append(f"正文有 {len(hollow)} 页留了大片空白：{'；'.join(hollow[:6])}{'…' if len(hollow) > 6 else ''}（页数从封面算起）。"
+                           "看一下预览：是图、表放不下挪走的，把后面的文字提到图表前面，或缩小图、调整表格列宽")
         apart, uncont = [], []
         for i, (kind, el, t) in enumerate(items):
             if zones[i] not in ("body", "appendix"):

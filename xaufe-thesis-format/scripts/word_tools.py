@@ -15,10 +15,12 @@
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _deps  # noqa: E402,F401  工作区里 .xaufe-deps 的依赖
@@ -574,11 +576,39 @@ def _render_pdf(pdf, outdir, pages):
     return made
 
 
+def _last_editor(path, name=None):
+    """文档属性里的“最后修改者”。不给 name 时读出来；给了就写回去，文档其他内容不动。
+    Word 一存盘就把它改成本机的账户名，论文交出去会带着，所以 Word 存完要还原。"""
+    part, tag = "docProps/core.xml", re.compile(rb"<cp:lastModifiedBy\s*/>|<cp:lastModifiedBy(?:\s[^>]*)?>(.*?)</cp:lastModifiedBy>", re.S)
+    with zipfile.ZipFile(path) as z:
+        core = z.read(part) if part in z.namelist() else b""
+        m = tag.search(core)
+        if name is None:
+            return (m.group(1) or b"") if m else b""
+        if not m or (m.group(1) or b"") == name:
+            return name
+        files = [(i, z.read(i)) for i in z.infolist()]
+    fd, tmp = tempfile.mkstemp(suffix=".docx", dir=os.path.dirname(os.path.abspath(path)))
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            for i, data in files:
+                if i.filename == part:
+                    data = core[:m.start()] + b"<cp:lastModifiedBy>" + name + b"</cp:lastModifiedBy>" + core[m.end():]
+                z.writestr(i, data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return name
+
+
 def refresh(a):
     from docx import Document
     for path in (a.docx, a.pdf):
         if _deps.busy(path):
             sys.exit(_deps.busy(path))
+    editor = _last_editor(a.docx)
     doc = Document(a.docx)
     blanks = _unpad(doc)
     if (not a.no_continued and _unsplit_tables(doc)) or blanks:
@@ -608,6 +638,7 @@ def refresh(a):
     for x in cont_skipped:
         print(f"{x}跨页了，但没能自动加续表，请人工处理")
     if out is not None:
+        _last_editor(a.docx, editor)
         print("已用 Word 更新目录与域。")
         out = "\n".join([ln for ln in out.splitlines() if not ln.startswith("TOPBLANK=")] + moved)
         for line in out.splitlines():
@@ -676,6 +707,8 @@ def to_docx(a):
             sys.exit("本机没有可用的 Word 或 LibreOffice，请让用户在 Word/WPS 里“另存为 .docx”后再试。")
         if os.path.abspath(tmp) != os.path.abspath(out):
             shutil.move(tmp, out)
+    else:
+        _last_editor(out, b"")           # Word 写进去的是本机账户名，不是原稿作者
     print("已转换：" + out)
     return 0
 

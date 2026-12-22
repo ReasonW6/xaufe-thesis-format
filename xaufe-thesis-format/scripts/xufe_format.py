@@ -2587,6 +2587,7 @@ CELL_PAD = CELL_MARGIN + 40
 SLIM_MARGIN = 120   # 差一点点就能每格排成一行时用：左右边距各 0.1 厘米
 TIGHT_MARGIN = 60   # 列太多、放不下时把单元格左右边距收到各 0.05 厘米
 HEAD_MAX = 12 * 210                  # 表头不超过 12 个字时，列宽尽量够它排成一行
+HEAD_WRAP_GAIN = 2                   # 让表头折行能省下超过 2 行时，才折表头
 _CJK_CH = "\u2e80-\u9fff\u3000-\u303f\uff00-\uffef"
 _PIECE = re.compile(rf"[（《【〔［「〈“‘]*(?:[{_CJK_CH}]|[^\s\u200b{_CJK_CH}]+)[），。、；：？！》】〕］」〉”’]*|[\s\u200b]+")
 # 汉字逐字可断，空格（含零宽空格）处可断，连续的西文不断开；前括号不落在行尾，后括号、标点不落在行首
@@ -2659,13 +2660,14 @@ def column_widths(cols, heads=None, total=None, pad=CELL_PAD):
     n = max([len(c) for c in cols], default=0)
     even = all(len(c) == n for c in cols)               # 每列的格数一样（没有合并单元格）才能逐行算表高
     best = None
-    for keep in range(len(cols)):                       # 最短的 keep 列保证一行放得下，其余的分剩下的宽度
-        short = sorted(range(len(cols)), key=lambda j: want[j])[:keep]
+    # 先按表头排成一行分；文字长的列因此被压窄、表格高出好几行时，再试表头也可以折行的分法
+    for keep, whole in [(k, True) for k in range(len(cols))] + [(k, False) for k in range(len(cols)) if heads and even]:
+        short = sorted(range(len(cols)), key=lambda j: want[j])[:keep]     # 最短的 keep 列保证一行放得下，其余的分剩下的宽度
         rest = [j for j in range(len(cols)) if j not in short]
         left = total - sum(want[j] for j in short)
         if left < sum(need[j] for j in rest) and keep:
-            break
-        sub = _spread([cols[j] for j in rest], [heads[j] for j in rest] if heads else None, left,
+            continue
+        sub = _spread([cols[j] for j in rest], [heads[j] for j in rest] if heads and whole else None, left,
                       [want[j] for j in rest], [need[j] for j in rest], pad)
         ws = list(want)
         for j, w in zip(rest, sub):
@@ -2674,8 +2676,10 @@ def column_widths(cols, heads=None, total=None, pad=CELL_PAD):
         cost = sum(max(row) for row in zip(*lines)) if even else sum(map(sum, lines))
         cost += (0.5 if even else 2) * sum(1 for c, w, ln in zip(cols, ws, lines) for t, k in zip(c, ln)
                           if k > 1 and len(norm(t)) <= 8)          # 短词折行难看：同样高时选不折短词的
-        if best is None or cost <= best[0]:
+        if best is None or (cost <= best[0] if whole else cost < best[0] - HEAD_WRAP_GAIN):
             best = (cost, ws)
+            if not whole:
+                best = (cost + HEAD_WRAP_GAIN, ws)      # 折表头的几种分法之间直接比高低
     return best[1]
 
 
@@ -3937,6 +3941,7 @@ def _paired_rows(rows, header):
 
 
 SHORT_TABLE = 16        # 行数不超过它的表整表不跨页（约半页高；更高的整张挪到下一页，会在上一页留下大片空白）
+SHORT_LINES = 20        # 行数不多、但单元格折行多的表：文字总行数（每行取最高的一格）超过它也算长表
 
 
 def _data_table_with_pictures(tbl):
@@ -4001,6 +4006,10 @@ def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
         long_cols = {at for at, span, tc in cells if span == 1 and long[tc]}
         wraps = {tc: at in long_cols if span == 1 else long[tc] for at, span, tc in cells}
     paired = _paired_rows(rows, header)
+    short = len(rows) <= SHORT_TABLE
+    if short and grid_rows is not None:
+        short = sum(max(sum(wrapped_lines(t, (sum(col_w[at:at + span]) - margin) * 10.5 / size) for t in _cell_lines(tc)) if _merge_of(tc) is None else 1
+                        for at, span, tc in row) for row in grid_rows) <= SHORT_LINES
     plain_head = len(rows) > header          # 表头不加粗：规范没有规定，照参考论文
     if plain_head:
         plain_math(rows[:header])
@@ -4030,7 +4039,7 @@ def format_table(tbl, S, keep_rstyles, rep, note_follows=False):
             long_text = wraps[tc] if tc in wraps else len(norm("".join(t.text or "" for t in tc.iter(W("t"))))) > 20
             for p in tc.findall(W("p")):
                 reset_ppr(p, S["tbl_text"], keep=() if ri < header else ("jc",))
-                if ri < len(rows) - 1 and (len(rows) <= SHORT_TABLE or ri <= header or ri in paired):   # 短表整表不跨页；长表允许跨页，但表头至少带两行数据
+                if ri < len(rows) - 1 and (short or ri <= header or ri in paired):   # 短表整表不跨页；长表允许跨页，但表头至少带两行数据
                     set_ppr(p, "keepNext")
                 if note_follows and (ri == len(rows) - 1 or ri >= len(rows) - 3 and ri >= header):     # 表注和最后三行在一起：续表不只剩一行“合计”
                     set_ppr(p, "keepNext")
